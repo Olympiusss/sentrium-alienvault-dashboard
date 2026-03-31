@@ -456,9 +456,8 @@ async def get_events(req: EventRequest):
         dep_url = dep["_resolved_url"]
         dep_name = dep.get("name", "Global")
 
-        # Get deployment-specific token
-        dep_token = await _get_deployment_token(client, dep_url)
-        headers = {"Authorization": f"Bearer {dep_token or token}", "Content-Type": "application/json"}
+        # Use central token directly for speed
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
         params = {
             f"{req.time_field}_gte": adj_start,
