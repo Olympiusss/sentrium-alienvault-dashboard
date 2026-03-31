@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sentrium Security Gateway — AlienVault USM Central</title>
+    <meta name="description" content="Enterprise Alarm Visualizer & Report Builder for AlienVault USM Central">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://cdn.datatables.net/1.13.7/css/jquery.dataTables.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+    <script src="https://cdn.datatables.net/1.13.7/js/jquery.dataTables.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+<body>
+    <!-- ═══ CURTAIN ANIMATION ═══ -->
+    <div class="curtain-container" id="curtain">
+        <div class="curtain-left"></div>
+        <div class="curtain-right"></div>
+    </div>
+
+    <!-- ═══ TOTP LOGIN GATE ═══ -->
+    <div id="login-gate">
+        <div class="login-wrapper">
+            <div class="logo-header">
+                <div class="logo-slashes">
+                    <div class="slash s1"></div>
+                    <div class="slash s2"></div>
+                    <div class="slash s3"></div>
+                </div>
+                <div class="logo-text">
+                    Sentrium <span class="accent">Security Gateway</span>
+                </div>
+            </div>
+            <div class="motto-bar">
+                <span class="motto-icon">✨</span>
+                <span class="motto-text">Detect, Defend and Disrupt.</span>
+            </div>
+            <div class="login-card">
+                <p class="login-info">Enter your 6-digit verification code from Google Authenticator.</p>
+                <div class="login-row">
+                    <input type="password" id="totp-input" maxlength="6" placeholder="000000" autocomplete="off">
+                    <button id="totp-btn" class="btn-primary" onclick="verifyTOTP()">Verify & Enter</button>
+                </div>
+                <div id="totp-error" class="error-msg hidden"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ═══ MAIN DASHBOARD ═══ -->
+    <div id="dashboard" class="hidden">
+        <!-- Header -->
+        <div class="dash-header">
+            <div class="logo-slashes small">
+                <div class="slash s1"></div>
+                <div class="slash s2"></div>
+                <div class="slash s3"></div>
+            </div>
+            <div class="dash-title">
+                AlienVault <span class="yellow">USM Central Dashboard</span>
+            </div>
+        </div>
+        <div class="dash-subtitle">
+            <span>Enterprise Alarm Visualizer & Report Builder</span>
+        </div>
+
+        <!-- Status bar -->
+        <div id="status-bar" class="status-bar hidden">
+            <span id="status-text"></span>
+        </div>
+
+        <!-- Global Controls -->
+        <div class="controls-row">
+            <div class="control-group">
+                <label>Start Date</label>
+                <input type="date" id="start-date">
+            </div>
+            <div class="control-group">
+                <label>Start Time</label>
+                <input type="time" id="start-time" value="00:00">
+            </div>
+            <div class="control-group">
+                <label>End Date</label>
+                <input type="date" id="end-date">
+            </div>
+            <div class="control-group">
+                <label>End Time</label>
+                <input type="time" id="end-time" value="23:59">
+            </div>
+        </div>
+
+        <div class="controls-row">
+            <button class="btn-secondary" id="auth-btn" onclick="authenticate()">
+                ⚡ 1. Authenticate & Fetch Clients
+            </button>
+            <div class="control-group" id="dep-select-wrap" style="display:none;">
+                <label>Select Client</label>
+                <select id="dep-select"><option value="-1">All Clients</option></select>
+            </div>
+        </div>
+
+        <hr class="divider">
+
+        <!-- Tabs -->
+        <div class="tabs">
+            <button class="tab active" onclick="switchTab('alarms')">⚡ Alarms Dashboard</button>
+            <button class="tab" onclick="switchTab('events')">🔷 Events Dashboard</button>
+        </div>
+
+        <!-- ═══ ALARMS TAB ═══ -->
+        <div id="tab-alarms" class="tab-panel">
+            <h2 class="section-title">⚡ Alarms Filters</h2>
+            <div class="controls-row">
+                <div class="control-group">
+                    <label>Alarm Status</label>
+                    <div class="checkbox-group">
+                        <label><input type="checkbox" value="open" checked> Open</label>
+                        <label><input type="checkbox" value="in_review" checked> In Review</label>
+                        <label><input type="checkbox" value="closed"> Closed</label>
+                    </div>
+                </div>
+                <div class="control-group">
+                    <label>Suppressed Filter</label>
+                    <select id="alarm-suppressed">
+                        <option>Not Suppressed</option>
+                        <option>Suppressed</option>
+                        <option>Both</option>
+                    </select>
+                </div>
+            </div>
+            <button class="btn-primary full-width" onclick="fetchAlarms()">⚡ Fetch & Visualize Alarms</button>
+
+            <!-- Alarm Results -->
+            <div id="alarm-results" class="hidden">
+                <div class="metrics-row" id="alarm-metrics"></div>
+                <div class="charts-row">
+                    <canvas id="chart-strategy" width="400" height="300"></canvas>
+                    <canvas id="chart-intent" width="400" height="300"></canvas>
+                </div>
+                <h3>Summary by Client</h3>
+                <div id="summary-table-wrap"></div>
+                <h3>Raw Alarms</h3>
+                <div id="alarms-table-wrap"></div>
+                <button class="btn-primary" onclick="exportExcel()" id="export-btn">📥 Download Excel Report</button>
+            </div>
+        </div>
+
+        <!-- ═══ EVENTS TAB ═══ -->
+        <div id="tab-events" class="tab-panel hidden">
+            <h2 class="section-title">🔷 Events Filters</h2>
+            <div class="controls-row">
+                <div class="control-group">
+                    <label>Time Filter Type</label>
+                    <select id="event-time-field">
+                        <option value="timestamp_occured">Time Created</option>
+                        <option value="timestamp_received">Time Received</option>
+                    </select>
+                </div>
+                <div class="control-group">
+                    <label>Suppressed Filter</label>
+                    <select id="event-suppressed">
+                        <option>Not Suppressed</option>
+                        <option>Suppressed</option>
+                        <option>Both</option>
+                    </select>
+                </div>
+            </div>
+            <div class="controls-row">
+                <button class="btn-primary" onclick="fetchEvents(0)" style="flex:1;">⚡ Fetch & Visualize Events</button>
+                <button class="btn-secondary" onclick="fetchEvents(currentEventPage+1)" style="flex:1;" id="load-more-events-btn" disabled>
+                    ➕ Load Next Page
+                </button>
+            </div>
+
+            <div id="event-results" class="hidden">
+                <div class="metrics-row" id="event-metrics"></div>
+                <div id="events-table-wrap"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+    // ═══ STATE ═══
+    let currentEventPage = 0;
+    let alarmDT = null;
+    let eventDT = null;
+    let chartStrategy = null;
+    let chartIntent = null;
+    let lastAlarmRequest = null;
+
+    // Set default dates
+    const today = new Date();
+    const weekAgo = new Date(today);
+    weekAgo.setDate(weekAgo.getDate() - 7);
+    document.getElementById('end-date').value = today.toISOString().split('T')[0];
+    document.getElementById('start-date').value = weekAgo.toISOString().split('T')[0];
+
+    // ═══ TOTP ═══
+    async function verifyTOTP() {
+        const code = document.getElementById('totp-input').value.trim();
+        if (code.length !== 6) { showError('totp-error', 'Enter a 6-digit code.'); return; }
+        try {
+            const r = await fetch('/api/verify-totp', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({code})
+            });
+            if (r.ok) {
+                document.getElementById('login-gate').classList.add('hidden');
+                document.getElementById('dashboard').classList.remove('hidden');
+                showCelebration();
+            } else {
+                showError('totp-error', 'Invalid token. Access denied.');
+            }
+        } catch (e) { showError('totp-error', 'Connection error.'); }
+    }
+
+    document.getElementById('totp-input').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') verifyTOTP();
+    });
+
+    // ═══ AUTH ═══
+    async function authenticate() {
+        const btn = document.getElementById('auth-btn');
+        btn.disabled = true;
+        btn.textContent = '⏳ Connecting...';
+        showStatus('Authenticating with AlienVault...');
+        try {
+            const r = await fetch('/api/auth');
+            const data = await r.json();
+            if (data.ok) {
+                const sel = document.getElementById('dep-select');
+                sel.innerHTML = '<option value="-1">All Clients</option>';
+                data.deployments.forEach((d, i) => {
+                    sel.innerHTML += `<option value="${i}">${d.name}${d.url ? ' (' + d.url.replace('https://', '') + ')' : ''}</option>`;
+                });
+                document.getElementById('dep-select-wrap').style.display = '';
+                const resolved = data.deployments.filter(d => d.has_url).length;
+                showStatus(`✅ Connected! ${data.deployments.length} clients found (${resolved} resolvable).`, 'success');
+            } else {
+                showStatus('❌ Authentication failed.', 'error');
+            }
+        } catch (e) {
+            showStatus('❌ Connection error: ' + e.message, 'error');
+        }
+        btn.disabled = false;
+        btn.textContent = '⚡ 1. Authenticate & Fetch Clients';
+    }
+
+    // ═══ ALARMS ═══
+    async function fetchAlarms() {
+        showStatus('⚡ Fetching alarms from all deployments in parallel...');
+        const statuses = [...document.querySelectorAll('#tab-alarms .checkbox-group input:checked')].map(c => c.value);
+        const req = buildRequest(statuses, 'alarm-suppressed');
+        lastAlarmRequest = req;
+
+        try {
+            const r = await fetch('/api/alarms', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(req)
+            });
+            const data = await r.json();
+
+            document.getElementById('alarm-results').classList.remove('hidden');
+
+            // Metrics
+            const metricsHtml = `
+                <div class="metric"><div class="metric-value">${data.total}</div><div class="metric-label">Total Alarms</div></div>
+                <div class="metric"><div class="metric-value">${data.summary.length}</div><div class="metric-label">Deployments</div></div>
+                <div class="metric"><div class="metric-value">${data.summary.length > 0 ? data.summary[0].Client : 'N/A'}</div><div class="metric-label">Top Client</div></div>
+            `;
+            document.getElementById('alarm-metrics').innerHTML = metricsHtml;
+
+            // Charts
+            renderPieChart('chart-strategy', data.records, 'Strategy', 'Strategy Breakdown');
+            renderPieChart('chart-intent', data.records, 'Intent', 'Intent Breakdown');
+
+            // Summary table
+            renderTable('summary-table-wrap', data.summary, ['Client', 'Alarms', 'Top Strategy', 'Top Intent', 'Top Method']);
+
+            // Raw alarms table (DataTables)
+            if (alarmDT) { alarmDT.destroy(); alarmDT = null; }
+            renderTable('alarms-table-wrap', data.records, ['Time', 'Alarm Summary', 'Intent', 'Strategy', 'Priority', 'Status', 'Sources', 'Destinations', 'Deployment']);
+            alarmDT = $('#alarms-table-wrap table').DataTable({
+                pageLength: 50, order: [[0, 'desc']],
+                language: { search: "🔍 Filter:", lengthMenu: "Show _MENU_" }
+            });
+
+            showStatus(`✅ Loaded ${data.total} alarms from ${data.summary.length} deployments.`, 'success');
+        } catch (e) {
+            showStatus('❌ Error: ' + e.message, 'error');
+        }
+    }
+
+    // ═══ EVENTS ═══
+    async function fetchEvents(page) {
+        if (page === 0) currentEventPage = 0;
+        showStatus(`⚡ Fetching events (page ${page + 1})...`);
+        const req = {
+            ...buildRequest([], 'event-suppressed'),
+            time_field: document.getElementById('event-time-field').value,
+            page: page
+        };
+
+        try {
+            const r = await fetch('/api/events', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(req)
+            });
+            const data = await r.json();
+
+            document.getElementById('event-results').classList.remove('hidden');
+
+            // Metrics
+            document.getElementById('event-metrics').innerHTML = `
+                <div class="metric"><div class="metric-value">${data.total}</div><div class="metric-label">Total Events</div></div>
+                <div class="metric"><div class="metric-value">${data.page + 1} / ${data.total_pages}</div><div class="metric-label">Page</div></div>
+                <div class="metric"><div class="metric-value">${data.records.length}</div><div class="metric-label">This Page</div></div>
+            `;
+
+            if (page === 0) {
+                if (eventDT) { eventDT.destroy(); eventDT = null; }
+                renderTable('events-table-wrap', data.records,
+                    ['Time Created', 'Event Name', 'Data Source', 'Source User', 'Source Country', 'Destination Country', 'Suppressed', 'Deployment']);
+                eventDT = $('#events-table-wrap table').DataTable({
+                    pageLength: 50, order: [[0, 'desc']],
+                    language: { search: "🔍 Filter:", lengthMenu: "Show _MENU_" }
+                });
+            } else {
+                // Append rows
+                data.records.forEach(rec => {
+                    eventDT.row.add([rec['Time Created'], rec['Event Name'], rec['Data Source'],
+                        rec['Source User'], rec['Source Country'], rec['Destination Country'],
+                        rec['Suppressed'], rec['Deployment']]).draw(false);
+                });
+            }
+
+            currentEventPage = data.page;
+            const moreBtn = document.getElementById('load-more-events-btn');
+            moreBtn.disabled = (data.page + 1 >= data.total_pages);
+
+            showStatus(`✅ Loaded ${data.records.length} events (page ${data.page + 1}/${data.total_pages}).`, 'success');
+        } catch (e) {
+            showStatus('❌ Event error: ' + e.message, 'error');
+        }
+    }
+
+    // ═══ EXPORT ═══
+    async function exportExcel() {
+        if (!lastAlarmRequest) return;
+        showStatus('📥 Generating Excel report...');
+        try {
+            const r = await fetch('/api/export-excel', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(lastAlarmRequest)
+            });
+            const blob = await r.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `AlienVault_Alarms_${new Date().toISOString().split('T')[0]}.xlsx`;
+            a.click();
+            URL.revokeObjectURL(url);
+            showStatus('✅ Excel downloaded!', 'success');
+        } catch (e) {
+            showStatus('❌ Export error: ' + e.message, 'error');
+        }
+    }
+
+    // ═══ HELPERS ═══
+    function buildRequest(statuses, suppressedId) {
+        const sd = document.getElementById('start-date').value;
+        const st = document.getElementById('start-time').value;
+        const ed = document.getElementById('end-date').value;
+        const et = document.getElementById('end-time').value;
+        return {
+            start_ms: new Date(`${sd}T${st}`).getTime(),
+            end_ms: new Date(`${ed}T${et}`).getTime(),
+            statuses: statuses,
+            suppressed: document.getElementById(suppressedId).value,
+            deployment_index: parseInt(document.getElementById('dep-select').value),
+        };
+    }
+
+    function renderTable(containerId, records, columns) {
+        const el = document.getElementById(containerId);
+        if (!records.length) { el.innerHTML = '<p class="no-data">No data returned.</p>'; return; }
+        let html = '<table class="display"><thead><tr>';
+        columns.forEach(c => html += `<th>${c}</th>`);
+        html += '</tr></thead><tbody>';
+        records.forEach(r => {
+            html += '<tr>';
+            columns.forEach(c => html += `<td>${r[c] || ''}</td>`);
+            html += '</tr>';
+        });
+        html += '</tbody></table>';
+        el.innerHTML = html;
+    }
+
+    function renderPieChart(canvasId, records, field, title) {
+        const counts = {};
+        records.forEach(r => { const v = r[field] || 'Unknown'; counts[v] = (counts[v] || 0) + 1; });
+        const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 7);
+        const labels = sorted.map(s => s[0]);
+        const values = sorted.map(s => s[1]);
+
+        const colors = ['#0022ff', '#2bbfff', '#ccff00', '#00cc88', '#ff6644', '#aa55ff', '#ffaa00'];
+
+        const canvas = document.getElementById(canvasId);
+        const existing = Chart.getChart(canvas);
+        if (existing) existing.destroy();
+
+        new Chart(canvas, {
+            type: 'doughnut',
+            data: { labels, datasets: [{ data: values, backgroundColor: colors.slice(0, values.length), borderWidth: 0 }] },
+            options: {
+                responsive: true, maintainAspectRatio: false,
+                plugins: {
+                    title: { display: true, text: title, color: '#e0e6f0', font: { size: 16, weight: 700 } },
+                    legend: { position: 'bottom', labels: { color: '#aabbcc', font: { size: 12 } } }
+                }
+            }
+        });
+    }
+
+    function showStatus(msg, type = 'info') {
+        const bar = document.getElementById('status-bar');
+        const text = document.getElementById('status-text');
+        bar.classList.remove('hidden', 'success', 'error', 'info');
+        bar.classList.add(type);
+        text.textContent = msg;
+        if (type === 'success') setTimeout(() => bar.classList.add('hidden'), 5000);
+    }
+
+    function showError(id, msg) {
+        const el = document.getElementById(id);
+        el.textContent = msg;
+        el.classList.remove('hidden');
+        setTimeout(() => el.classList.add('hidden'), 4000);
+    }
+
+    function switchTab(name) {
+        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+        document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+        document.getElementById('tab-' + name).classList.remove('hidden');
+        event.target.classList.add('active');
+    }
+
+    function showCelebration() {
+        // Create confetti burst
+        for (let i = 0; i < 50; i++) {
+            const c = document.createElement('div');
+            c.className = 'confetti';
+            c.style.left = Math.random() * 100 + 'vw';
+            c.style.animationDelay = Math.random() * 2 + 's';
+            c.style.backgroundColor = ['#0022ff', '#2bbfff', '#ccff00', '#00cc88'][Math.floor(Math.random() * 4)];
+            document.body.appendChild(c);
+            setTimeout(() => c.remove(), 3000);
+        }
+        showStatus('🚀 Security Gateway Unlocked! Welcome to the Dashboard.', 'success');
+    }
+
+    // Remove curtain after animation
+    setTimeout(() => {
+        const curtain = document.getElementById('curtain');
+        if (curtain) curtain.style.display = 'none';
+    }, 2000);
+    </script>
+</body>
+</html>

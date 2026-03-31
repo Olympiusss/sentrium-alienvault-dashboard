@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.streamlit/
+app.py
+test_*.py
+fix.py
+restore.py
+deploy.sh
