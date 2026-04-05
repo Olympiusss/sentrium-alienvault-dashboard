@@ -171,12 +171,38 @@ async def _fetch_deployments(client: httpx.AsyncClient, token: str, base_path: s
     print("[DEPLOY] All attempts failed.")
     return []
 
+async def _get_deployment_token(client: httpx.AsyncClient, dep_url: str) -> str | None:
+    """Authenticate against a specific deployment and cache the token."""
+    dep_base = dep_url.rstrip("/")
+    cache_key = f"dep_token_{dep_base}"
+    
+    # Check cache first
+    cached = _cache.get(cache_key)
+    if cached and time.time() < cached["expiry"]:
+        return cached["token"]
+
+    for ep in ("/api/2.0/oauth/token", "/api/1.1/oauth/token", "/api/1.0/oauth/token"):
+        try:
+            r = await client.post(dep_base + ep,
+                                  auth=(CLIENT_ID, CLIENT_SECRET),
+                                  data={"grant_type": "client_credentials"}, timeout=10)
+            if r.status_code == 200:
+                token_data = r.json()
+                token = token_data.get("access_token")
+                expires_in = int(token_data.get("expires_in", 3600))
+                _cache[cache_key] = {"token": token, "expiry": time.time() + expires_in - 300}
+                return token
+        except Exception:
+            continue
+    return None
 
 # ── Fetch alarms from ONE deployment (async) ────────────────────────────
 async def _fetch_alarms_one(client: httpx.AsyncClient, dep_url: str, token: str,
                             start_ms: int, end_ms: int, dep_name: str) -> list[dict]:
-    """Fetch all alarm pages from a single deployment using the central token."""
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    """Fetch all alarm pages from a single deployment."""
+    dep_token = await _get_deployment_token(client, dep_url)
+    auth_token = dep_token or token
+    headers = {"Authorization": f"Bearer {auth_token}", "Content-Type": "application/json"}
 
     params = {
         "timestamp_occured_gte": start_ms,
@@ -456,8 +482,9 @@ async def get_events(req: EventRequest):
         dep_url = dep["_resolved_url"]
         dep_name = dep.get("name", "Global")
 
-        # Use central token directly for speed
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        # Get deployment-specific token
+        dep_token = await _get_deployment_token(client, dep_url)
+        headers = {"Authorization": f"Bearer {dep_token or token}", "Content-Type": "application/json"}
 
         params = {
             f"{req.time_field}_gte": adj_start,
