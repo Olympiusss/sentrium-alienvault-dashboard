@@ -601,26 +601,44 @@ async def get_events(req: EventRequest):
         elif req.suppressed == "Not Suppressed":
             params["suppressed"] = "false"
 
-        url = dep_url.rstrip("/") + "/api/2.0/events"
+        url = urljoin(dep_url.rstrip("/") + "/", "/api/2.0/events")
+        print(f"[EVENTS] dep_url={dep_url}, final_url={url}")
         try:
             r = await client.get(url, headers=headers, params=params, timeout=30)
             r.raise_for_status()
+            raw_text = r.text
             data = r.json()
             page_meta = data.get("page", {})
 
             # Parse events with fallbacks
             events = []
             if "_embedded" in data:
-                events = data["_embedded"].get("events", data["_embedded"].get("eventResourceList", []))
+                embedded = data["_embedded"]
+                # Try every key inside _embedded
+                for key in ("events", "eventResourceList", "eventResources"):
+                    if key in embedded and isinstance(embedded[key], list):
+                        events = embedded[key]
+                        break
+                if not events:
+                    # Take the first list found in _embedded
+                    for key, val in embedded.items():
+                        if isinstance(val, list) and len(val) > 0:
+                            events = val
+                            print(f"[EVENTS] Found events under _embedded.{key} ({len(val)} items)")
+                            break
             elif "events" in data:
                 events = data["events"]
             elif isinstance(data, list):
                 events = data
 
-            print(f"[EVENTS] URL: {url}")
             print(f"[EVENTS] Response keys: {list(data.keys()) if isinstance(data, dict) else 'list'}")
-            print(f"[EVENTS] _embedded keys: {list(data.get('_embedded', {}).keys()) if isinstance(data, dict) else 'N/A'}")
+            if "_embedded" in data:
+                print(f"[EVENTS] _embedded keys: {list(data['_embedded'].keys())}")
+                for k, v in data["_embedded"].items():
+                    print(f"[EVENTS]   _embedded.{k}: type={type(v).__name__}, len={len(v) if isinstance(v, (list, dict)) else 'N/A'}")
             print(f"[EVENTS] Parsed {len(events)} events, total={page_meta.get('totalElements', 0)}")
+            if len(events) == 0:
+                print(f"[EVENTS] EMPTY! First 500 chars of response: {raw_text[:500]}")
 
             for e in events:
                 e["_deployment_name"] = dep_name
