@@ -317,6 +317,7 @@ def process_alarms(alarms: list[dict]) -> list[dict]:
             "Status": a.get("status", "Unknown"),
             "Sources": ", ".join(sources),
             "Destinations": ", ".join(dests),
+            "Destination Username": a.get("destination_username", ""),
             "Labels": ", ".join(a.get("alarm_labels", a.get("labels", []))) if isinstance(a.get("alarm_labels", a.get("labels", [])), list) else "",
             "Deployment": a.get("_deployment_name", "Unknown"),
             "Time": time_str,
@@ -442,8 +443,63 @@ async def get_alarms(req: AlarmRequest):
 
         # Summary by deployment
         summary: list[dict] = []
+        priority_counts: list[dict] = []
+        top_sources: list[dict] = []
+        top_dests: list[dict] = []
+        failed_logons: list[dict] = []
+        user_activities: list[dict] = []
+
         if records:
             df = pd.DataFrame(records)
+
+            # Priority breakdown
+            if "Priority" in df.columns:
+                prio = df["Priority"].value_counts().reset_index()
+                prio.columns = ["Priority", "Count"]
+                priority_counts = prio.to_dict(orient="records")
+
+            # Top Sources (explode comma-separated)
+            if "Sources" in df.columns:
+                src_series = df["Sources"].replace("", pd.NA).dropna()
+                if not src_series.empty:
+                    exploded = src_series.astype(str).str.split(",").explode().str.strip()
+                    exploded = exploded[exploded != ""]
+                    if not exploded.empty:
+                        src_counts = exploded.value_counts().head(10).reset_index()
+                        src_counts.columns = ["Source", "Count"]
+                        top_sources = src_counts.to_dict(orient="records")
+
+            # Top Destinations (explode comma-separated)
+            if "Destinations" in df.columns:
+                dst_series = df["Destinations"].replace("", pd.NA).dropna()
+                if not dst_series.empty:
+                    exploded = dst_series.astype(str).str.split(",").explode().str.strip()
+                    exploded = exploded[exploded != ""]
+                    if not exploded.empty:
+                        dst_counts = exploded.value_counts().head(10).reset_index()
+                        dst_counts.columns = ["Destination", "Count"]
+                        top_dests = dst_counts.to_dict(orient="records")
+
+            # Failed Logons (Method contains 'Failed' or 'Logon')
+            if "Method" in df.columns:
+                df_failed = df[df["Method"].str.contains("Failed|Logon", case=False, na=False)].copy()
+                if not df_failed.empty:
+                    fl_counts = df_failed.groupby(["Method", "Destination Username"]).size().reset_index(name="Count")
+                    fl_counts = fl_counts.rename(columns={"Method": "Failed Logon Type"})
+                    fl_counts = fl_counts[["Failed Logon Type", "Count", "Destination Username"]]
+                    fl_counts = fl_counts.sort_values(by="Count", ascending=False)
+                    failed_logons = fl_counts.to_dict(orient="records")
+
+            # User Activities (Method contains 'User')
+            if "Method" in df.columns:
+                df_user = df[df["Method"].str.contains("User", case=False, na=False)].copy()
+                if not df_user.empty:
+                    ua_counts = df_user.groupby(["Method", "Destination Username"]).size().reset_index(name="Count")
+                    ua_counts = ua_counts.rename(columns={"Method": "User Activity Type"})
+                    ua_counts = ua_counts[["User Activity Type", "Count", "Destination Username"]]
+                    ua_counts = ua_counts.sort_values(by="Count", ascending=False)
+                    user_activities = ua_counts.to_dict(orient="records")
+
             for dep_name in df["Deployment"].unique():
                 dep_df = df[df["Deployment"] == dep_name]
                 summary.append({
@@ -455,7 +511,14 @@ async def get_alarms(req: AlarmRequest):
                 })
             summary.sort(key=lambda x: x["Alarms"], reverse=True)
 
-        return {"records": records, "summary": summary, "total": len(records)}
+        return {
+            "records": records, "summary": summary, "total": len(records),
+            "priority_counts": priority_counts,
+            "top_sources": top_sources,
+            "top_destinations": top_dests,
+            "failed_logons": failed_logons,
+            "user_activities": user_activities,
+        }
 
 
 @app.post("/api/events")
