@@ -547,7 +547,7 @@ async def get_alarms(req: AlarmRequest):
 
 @app.post("/api/events")
 async def get_events(req: EventRequest):
-    """Fetch events with server-side filtering."""
+    """Fetch events with server-side filtering and categorization."""
     async with httpx.AsyncClient(verify=False, timeout=60) as client:
         token, _ = await ensure_token(client)
         deps = _cache.get("deployments", [])
@@ -564,7 +564,10 @@ async def get_events(req: EventRequest):
         else:
             dep = deps[req.deployment_index]
         if not dep or not dep.get("_resolved_url"):
-            return {"records": [], "total": 0, "page": 0, "total_pages": 0}
+            return {"records": [], "total": 0, "page": 0, "total_pages": 0,
+                    "data_sources": [], "event_names": [], "source_users": [],
+                    "sensors": [], "dest_ports": [], "source_countries": [],
+                    "dest_countries": []}
 
         dep_url = dep["_resolved_url"]
         dep_name = dep.get("name", "Global")
@@ -595,11 +598,49 @@ async def get_events(req: EventRequest):
             for e in events:
                 e["_deployment_name"] = dep_name
             records = process_events(events)
+
+            # Build categorization breakdowns
+            data_sources: list[dict] = []
+            event_names: list[dict] = []
+            source_users: list[dict] = []
+            sensors: list[dict] = []
+            dest_ports: list[dict] = []
+            source_countries: list[dict] = []
+            dest_countries: list[dict] = []
+
+            if records:
+                df = pd.DataFrame(records)
+
+                def _top_counts(col: str, label: str, n: int = 10) -> list[dict]:
+                    if col not in df.columns:
+                        return []
+                    series = df[col].replace("", pd.NA).dropna()
+                    if series.empty:
+                        return []
+                    counts = series.value_counts().head(n).reset_index()
+                    counts.columns = [label, "Count"]
+                    return counts.to_dict(orient="records")
+
+                data_sources = _top_counts("Data Source", "Data Source", 10)
+                event_names = _top_counts("Event Name", "Event Name", 10)
+                source_users = _top_counts("Source User", "Source User", 10)
+                sensors = _top_counts("Sensor", "Sensor", 10)
+                dest_ports = _top_counts("Destination Port", "Destination Port", 10)
+                source_countries = _top_counts("Source Country", "Source Country", 10)
+                dest_countries = _top_counts("Destination Country", "Destination Country", 10)
+
             return {
                 "records": records,
                 "total": page_meta.get("totalElements", 0),
                 "page": page_meta.get("number", 0),
                 "total_pages": page_meta.get("totalPages", 0),
+                "data_sources": data_sources,
+                "event_names": event_names,
+                "source_users": source_users,
+                "sensors": sensors,
+                "dest_ports": dest_ports,
+                "source_countries": source_countries,
+                "dest_countries": dest_countries,
             }
         except Exception as e:
             raise HTTPException(500, f"Event fetch failed: {e}")
