@@ -23,6 +23,12 @@ CLIENT_ID = os.getenv("ALIENVAULT_CLIENT_ID", "").strip()
 CLIENT_SECRET = os.getenv("ALIENVAULT_CLIENT_SECRET", "").strip()
 TOTP_SECRET = os.getenv("TOTP_SECRET", "47SNEP3E7NZX2W6J").strip()
 
+# Startup diagnostics
+print(f"[STARTUP] ALIENVAULT_URL: {ALIENVAULT_URL or '(NOT SET!)'}")
+print(f"[STARTUP] CLIENT_ID: {CLIENT_ID[:4]}{'*' * (len(CLIENT_ID)-4) if len(CLIENT_ID) > 4 else '(NOT SET!)'}")
+print(f"[STARTUP] CLIENT_SECRET: {'SET (' + str(len(CLIENT_SECRET)) + ' chars)' if CLIENT_SECRET else '(NOT SET!)'}")
+print(f"[STARTUP] TOTP_SECRET: {'SET' if TOTP_SECRET else '(NOT SET!)'}")
+
 # ── In‑memory cache ─────────────────────────────────────────────────────
 _cache = {
     "token": None,
@@ -95,12 +101,19 @@ async def _get_token(client: httpx.AsyncClient) -> tuple[str | None, str | None,
     for ep in endpoints:
         url = base + ep
         try:
+            print(f"[AUTH] Trying: {url}")
             r = await client.post(url, auth=(CLIENT_ID, CLIENT_SECRET),
                                   data={"grant_type": "client_credentials"}, timeout=10)
+            print(f"[AUTH] {ep} -> {r.status_code}")
             if r.status_code == 200:
+                token_data = r.json()
+                access_token = token_data.get("access_token")
+                print(f"[AUTH] Token obtained: {'YES' if access_token else 'NO (empty!)'} from {ep}")
+                print(f"[AUTH] Token keys: {list(token_data.keys())}")
                 path = "/api/1.1" if "1.1" in ep else ("/api/2.0" if "2.0" in ep else "/api/1.1")
-                return r.json().get("access_token"), path, None
-        except Exception:
+                return access_token, path, None
+        except Exception as e:
+            print(f"[AUTH] {ep} -> Exception: {e}")
             continue
     return None, None, "Authentication failed on all endpoints."
 
