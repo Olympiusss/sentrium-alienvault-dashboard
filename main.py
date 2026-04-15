@@ -607,7 +607,21 @@ async def get_events(req: EventRequest):
             r.raise_for_status()
             data = r.json()
             page_meta = data.get("page", {})
-            events = data.get("_embedded", {}).get("events", [])
+
+            # Parse events with fallbacks
+            events = []
+            if "_embedded" in data:
+                events = data["_embedded"].get("events", data["_embedded"].get("eventResourceList", []))
+            elif "events" in data:
+                events = data["events"]
+            elif isinstance(data, list):
+                events = data
+
+            print(f"[EVENTS] URL: {url}")
+            print(f"[EVENTS] Response keys: {list(data.keys()) if isinstance(data, dict) else 'list'}")
+            print(f"[EVENTS] _embedded keys: {list(data.get('_embedded', {}).keys()) if isinstance(data, dict) else 'N/A'}")
+            print(f"[EVENTS] Parsed {len(events)} events, total={page_meta.get('totalElements', 0)}")
+
             for e in events:
                 e["_deployment_name"] = dep_name
             records = process_events(events)
