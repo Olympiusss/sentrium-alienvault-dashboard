@@ -448,9 +448,11 @@
             document.getElementById('event-results').classList.remove('hidden');
 
             // Metrics
+            const evtTotal = (data.total || 0);
+            const evtLoaded = (data.records || []).length;
             document.getElementById('event-metrics').innerHTML = `
-                <div class="metric"><div class="metric-value">${data.total.toLocaleString()}</div><div class="metric-label">Total Events</div></div>
-                <div class="metric"><div class="metric-value">${data.records.length.toLocaleString()}</div><div class="metric-label">Events Loaded</div></div>
+                <div class="metric"><div class="metric-value">${evtTotal.toLocaleString()}</div><div class="metric-label">Total Events</div></div>
+                <div class="metric"><div class="metric-value">${evtLoaded.toLocaleString()}</div><div class="metric-label">Events Loaded</div></div>
             `;
 
             // Event Categorization tables

@@ -338,6 +338,31 @@ def process_alarms(alarms: list[dict]) -> list[dict]:
         })
     return records
 
+# ISO country code to full name mapping
+_COUNTRY_MAP = {
+    "US": "United States", "GB": "United Kingdom", "NG": "Nigeria",
+    "DE": "Germany", "FR": "France", "IE": "Ireland", "ZA": "South Africa",
+    "CA": "Canada", "AU": "Australia", "IN": "India", "JP": "Japan",
+    "BR": "Brazil", "NL": "Netherlands", "SG": "Singapore", "SE": "Sweden",
+    "IT": "Italy", "ES": "Spain", "KR": "South Korea", "MX": "Mexico",
+    "CN": "China", "RU": "Russia", "PL": "Poland", "CH": "Switzerland",
+    "BE": "Belgium", "AT": "Austria", "NO": "Norway", "DK": "Denmark",
+    "FI": "Finland", "PT": "Portugal", "CZ": "Czech Republic", "RO": "Romania",
+    "HU": "Hungary", "IL": "Israel", "TW": "Taiwan", "HK": "Hong Kong",
+    "NZ": "New Zealand", "AR": "Argentina", "CL": "Chile", "CO": "Colombia",
+    "PH": "Philippines", "TH": "Thailand", "MY": "Malaysia", "ID": "Indonesia",
+    "AE": "UAE", "SA": "Saudi Arabia", "EG": "Egypt", "KE": "Kenya",
+    "GH": "Ghana", "PK": "Pakistan", "BD": "Bangladesh", "VN": "Vietnam",
+    "UA": "Ukraine", "TR": "Turkey", "GR": "Greece", "BG": "Bulgaria",
+    "HR": "Croatia", "RS": "Serbia", "SK": "Slovakia", "LT": "Lithuania",
+    "LV": "Latvia", "EE": "Estonia", "SI": "Slovenia", "LU": "Luxembourg",
+}
+
+def _country_name(code: str) -> str:
+    if not code:
+        return ""
+    return _COUNTRY_MAP.get(code.upper(), code)
+
 
 def process_events(events: list[dict]) -> list[dict]:
     records = []
@@ -356,14 +381,21 @@ def process_events(events: list[dict]) -> list[dict]:
                 tr = datetime.datetime.fromtimestamp(ts_received / 1000, tz=tz.utc).strftime("%b %d, %Y %I:%M %p")
             except Exception:
                 tr = str(ts_received)
+
+        # Sensor: prefer human-readable name over UUID
+        sensor = str(e.get("sensor_name") or e.get("source_asset_name") or e.get("sensor") or e.get("sensor_uuid") or "Unknown")
+
+        # Data source: try multiple fields
+        data_source = str(e.get("data_source_name") or e.get("plugin_name") or e.get("plugin") or e.get("data_source") or "")
+
         records.append({
             "Event Name": str(e.get("event_name", "Unknown")),
-            "Sensor": str(e.get("sensor_uuid", "Unknown")),
-            "Data Source": str(e.get("plugin") or e.get("data_source") or ""),
+            "Sensor": sensor,
+            "Data Source": data_source,
             "Source User": str(e.get("source_username") or e.get("source_user") or ""),
             "Destination Port": str(e.get("destination_port") or ""),
-            "Source Country": str(e.get("source_country") or ""),
-            "Destination Country": str(e.get("destination_country") or ""),
+            "Source Country": _country_name(str(e.get("source_country") or "")),
+            "Destination Country": _country_name(str(e.get("destination_country") or "")),
             "Time Created": tc,
             "Time Received": tr,
             "Suppressed": str(e.get("suppressed", False)),
@@ -637,6 +669,15 @@ async def get_events(req: EventRequest):
                 for k, v in data["_embedded"].items():
                     print(f"[EVENTS]   _embedded.{k}: type={type(v).__name__}, len={len(v) if isinstance(v, (list, dict)) else 'N/A'}")
             print(f"[EVENTS] Parsed {len(events)} events, total={page_meta.get('totalElements', 0)}")
+            if events:
+                e0 = events[0]
+                print(f"[EVENTS] First event keys: {sorted(e0.keys())}")
+                # Dump sensor/data_source related fields
+                for fld in ("sensor_uuid", "sensor_name", "sensor", "source_asset_name",
+                            "plugin", "plugin_name", "data_source", "data_source_name",
+                            "source_country", "destination_country", "destination_port"):
+                    if fld in e0:
+                        print(f"[EVENTS]   {fld} = {e0[fld]}")
             if len(events) == 0:
                 print(f"[EVENTS] EMPTY! First 500 chars of response: {raw_text[:500]}")
 
