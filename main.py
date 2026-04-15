@@ -444,6 +444,9 @@ async def get_alarms(req: AlarmRequest):
         # Summary by deployment
         summary: list[dict] = []
         priority_counts: list[dict] = []
+        intent_counts: list[dict] = []
+        strategy_counts: list[dict] = []
+        method_counts: list[dict] = []
         top_sources: list[dict] = []
         top_dests: list[dict] = []
         failed_logons: list[dict] = []
@@ -457,6 +460,24 @@ async def get_alarms(req: AlarmRequest):
                 prio = df["Priority"].value_counts().reset_index()
                 prio.columns = ["Priority", "Count"]
                 priority_counts = prio.to_dict(orient="records")
+
+            # Intent breakdown
+            if "Intent" in df.columns and not df["Intent"].empty:
+                ic = df["Intent"].value_counts().reset_index()
+                ic.columns = ["Intent", "Count"]
+                intent_counts = ic.to_dict(orient="records")
+
+            # Strategy breakdown
+            if "Strategy" in df.columns and not df["Strategy"].empty:
+                sc = df["Strategy"].value_counts().reset_index()
+                sc.columns = ["Strategy", "Count"]
+                strategy_counts = sc.to_dict(orient="records")
+
+            # Method breakdown (top 10)
+            if "Method" in df.columns and not df["Method"].empty:
+                mc = df["Method"].value_counts().head(10).reset_index()
+                mc.columns = ["Method", "Count"]
+                method_counts = mc.to_dict(orient="records")
 
             # Top Sources (explode comma-separated)
             if "Sources" in df.columns:
@@ -514,6 +535,9 @@ async def get_alarms(req: AlarmRequest):
         return {
             "records": records, "summary": summary, "total": len(records),
             "priority_counts": priority_counts,
+            "intent_counts": intent_counts,
+            "strategy_counts": strategy_counts,
+            "method_counts": method_counts,
             "top_sources": top_sources,
             "top_destinations": top_dests,
             "failed_logons": failed_logons,
