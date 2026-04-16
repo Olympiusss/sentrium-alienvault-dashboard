@@ -67,6 +67,7 @@ class UserActivityRequest(BaseModel):
     start_ms: int
     end_ms: int
     granularity: str = "daily"  # minutes, hourly, daily, monthly, quarterly
+    deployment_index: int = -1  # -1 = All, else specific client
 
 # ── Helper: resolve deployment URL ──────────────────────────────────────
 def _resolve_deployment_url(dep: dict) -> str | None:
@@ -726,10 +727,14 @@ async def get_events(req: EventRequest):
                 source_countries = _top_counts("Source Country", "Source Country", 10)
                 dest_countries = _top_counts("Destination Country", "Destination Country", 10)
 
-                # Cache known users for autocomplete
+                # Cache known users for autocomplete (per deployment + global)
                 if "Source User" in df.columns:
-                    users = df["Source User"].replace("", pd.NA).dropna().unique()
-                    _cache["known_users"].update(str(u) for u in users if u)
+                    users = set(str(u) for u in df["Source User"].replace("", pd.NA).dropna().unique() if u)
+                    _cache["known_users"].update(users)
+                    dep_key = f"known_users_{req.deployment_index}"
+                    if dep_key not in _cache:
+                        _cache[dep_key] = set()
+                    _cache[dep_key].update(users)
 
             return {
                 "records": records,
@@ -787,17 +792,28 @@ async def export_excel(req: AlarmRequest):
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# KNOWN USERS — Autocomplete Cache
+# KNOWN USERS — Autocomplete Cache (per deployment)
 # ══════════════════════════════════════════════════════════════════════════
 
 @app.get("/api/known-users")
-async def get_known_users(q: str = ""):
-    """Return cached usernames for autocomplete. Optional prefix filter."""
-    users = sorted(_cache.get("known_users", set()))
+async def get_known_users(q: str = "", deployment_index: int = -1):
+    """Return cached usernames for autocomplete, optionally scoped to a deployment."""
+    # Collect users from the right scope
+    if deployment_index >= 0:
+        dep_key = f"known_users_{deployment_index}"
+        users = sorted(_cache.get(dep_key, set()))
+    else:
+        # Merge all per-deployment caches + global
+        all_users = set(_cache.get("known_users", set()))
+        for k, v in _cache.items():
+            if k.startswith("known_users_") and isinstance(v, set):
+                all_users.update(v)
+        users = sorted(all_users)
+
     if q:
         q_lower = q.lower()
         users = [u for u in users if q_lower in u.lower()]
-    return {"users": users[:50]}  # Cap at 50 suggestions
+    return {"users": users[:50]}
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -890,7 +906,7 @@ def _group_timeline(records: list[dict], granularity: str) -> list[dict]:
 
 @app.post("/api/user-activity")
 async def get_user_activity(req: UserActivityRequest):
-    """Search for a user's activity log across ALL deployments."""
+    """Search for a user's activity log on the selected deployment."""
     async with httpx.AsyncClient(verify=False, timeout=90) as client:
         token, _ = await ensure_token(client)
         deps = _cache.get("deployments", [])
@@ -905,12 +921,18 @@ async def get_user_activity(req: UserActivityRequest):
         if not username:
             raise HTTPException(400, "Username is required.")
 
-        print(f"[USER-ACT] Searching '{username}' across {len(deps)} deployments...")
+        # Scope to selected deployment or search all
+        if req.deployment_index >= 0 and req.deployment_index < len(deps):
+            target_deps = [deps[req.deployment_index]]
+            print(f"[USER-ACT] Searching '{username}' on client: {target_deps[0].get('name', 'Unknown')}")
+        else:
+            target_deps = [d for d in deps if d.get("_resolved_url")]
+            print(f"[USER-ACT] Searching '{username}' across ALL {len(target_deps)} deployments...")
 
-        # Search all deployments in parallel
+        # Search target deployment(s) in parallel
         tasks = [
             _search_user_events(client, dep, username, adj_start, adj_end, token)
-            for dep in deps if dep.get("_resolved_url")
+            for dep in target_deps if dep.get("_resolved_url")
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 

@@ -293,7 +293,7 @@
         <!-- ═══ USER ACTIVITY TAB ═══ -->
         <div id="tab-user-activity" class="tab-panel hidden">
             <h2 class="section-title">👤 User Activity Log</h2>
-            <p style="color:#8899aa;margin-bottom:20px;">Search for a specific user's activity across all clients. Start typing to see suggestions from known users.</p>
+            <p style="color:#8899aa;margin-bottom:20px;">Search for a specific user's activity on the selected client. Start typing to see suggestions from known users.</p>
 
             <div class="controls-row">
                 <div class="control-group" style="flex:2;position:relative;">
@@ -703,7 +703,8 @@
 
             debounceTimer = setTimeout(async () => {
                 try {
-                    const r = await fetch(`/api/known-users?q=${encodeURIComponent(q)}`);
+                    const depIdx = document.getElementById('dep-select').value;
+                    const r = await fetch(`/api/known-users?q=${encodeURIComponent(q)}&deployment_index=${depIdx}`);
                     const data = await r.json();
                     if (!data.users || !data.users.length) { dropdown.style.display = 'none'; return; }
 
@@ -751,6 +752,7 @@
             start_ms: new Date(`${sd}T${st}`).getTime(),
             end_ms: new Date(`${ed}T${et}`).getTime(),
             granularity: granularity,
+            deployment_index: parseInt(document.getElementById('dep-select').value),
         };
 
         try {
