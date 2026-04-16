@@ -35,6 +35,7 @@ _cache = {
     "token_expiry": 0,
     "base_api_path": None,
     "deployments": [],
+    "known_users": set(),  # Autocomplete cache for user activity search
 }
 
 app = FastAPI(title="Sentrium AlienVault Dashboard")
@@ -61,6 +62,11 @@ class EventRequest(BaseModel):
     deployment_index: int = -1
     page: int = 0
 
+class UserActivityRequest(BaseModel):
+    username: str
+    start_ms: int
+    end_ms: int
+    granularity: str = "daily"  # minutes, hourly, daily, monthly, quarterly
 
 # ── Helper: resolve deployment URL ──────────────────────────────────────
 def _resolve_deployment_url(dep: dict) -> str | None:
@@ -577,6 +583,11 @@ async def get_alarms(req: AlarmRequest):
                 })
             summary.sort(key=lambda x: x["Alarms"], reverse=True)
 
+            # Cache destination usernames for autocomplete
+            if "Destination Username" in df.columns:
+                dest_users = df["Destination Username"].replace("", pd.NA).dropna().unique()
+                _cache["known_users"].update(str(u) for u in dest_users if u)
+
         return {
             "records": records, "summary": summary, "total": len(records),
             "priority_counts": priority_counts,
@@ -715,6 +726,11 @@ async def get_events(req: EventRequest):
                 source_countries = _top_counts("Source Country", "Source Country", 10)
                 dest_countries = _top_counts("Destination Country", "Destination Country", 10)
 
+                # Cache known users for autocomplete
+                if "Source User" in df.columns:
+                    users = df["Source User"].replace("", pd.NA).dropna().unique()
+                    _cache["known_users"].update(str(u) for u in users if u)
+
             return {
                 "records": records,
                 "total": page_meta.get("totalElements", 0),
@@ -768,6 +784,183 @@ async def export_excel(req: AlarmRequest):
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# KNOWN USERS — Autocomplete Cache
+# ══════════════════════════════════════════════════════════════════════════
+
+@app.get("/api/known-users")
+async def get_known_users(q: str = ""):
+    """Return cached usernames for autocomplete. Optional prefix filter."""
+    users = sorted(_cache.get("known_users", set()))
+    if q:
+        q_lower = q.lower()
+        users = [u for u in users if q_lower in u.lower()]
+    return {"users": users[:50]}  # Cap at 50 suggestions
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# USER ACTIVITY LOG — Cross-Client Search
+# ══════════════════════════════════════════════════════════════════════════
+
+async def _search_user_events(client: httpx.AsyncClient, dep: dict, username: str,
+                               adj_start: int, adj_end: int, central_token: str) -> list[dict]:
+    """Fetch events for a specific user from a single deployment."""
+    dep_url = dep.get("_resolved_url")
+    if not dep_url:
+        return []
+    dep_name = dep.get("name", "Unknown")
+
+    dep_token = await _get_deployment_token(client, dep_url)
+    headers = {"Authorization": f"Bearer {dep_token or central_token}", "Content-Type": "application/json"}
+
+    params = {
+        "timestamp_occured_gte": adj_start,
+        "timestamp_occured_lte": adj_end,
+        "sort": "timestamp_occured,desc",
+        "size": 2500,
+        "source_username": username,
+    }
+
+    url = urljoin(dep_url.rstrip("/") + "/", "/api/2.0/events")
+    try:
+        r = await client.get(url, headers=headers, params=params, timeout=30)
+        if r.status_code != 200:
+            print(f"[USER-ACT] {dep_name}: HTTP {r.status_code}")
+            return []
+        data = r.json()
+        events = []
+        if "_embedded" in data:
+            embedded = data["_embedded"]
+            for key in ("events", "eventResourceList", "eventResources"):
+                if key in embedded and isinstance(embedded[key], list):
+                    events = embedded[key]
+                    break
+            if not events:
+                for key, val in embedded.items():
+                    if isinstance(val, list) and len(val) > 0:
+                        events = val
+                        break
+        elif "events" in data:
+            events = data["events"]
+
+        for e in events:
+            e["_deployment_name"] = dep_name
+        print(f"[USER-ACT] {dep_name}: found {len(events)} events for '{username}'")
+        return events
+    except Exception as e:
+        print(f"[USER-ACT] {dep_name}: error - {e}")
+        return []
+
+
+def _group_timeline(records: list[dict], granularity: str) -> list[dict]:
+    """Group event records into timeline buckets by granularity."""
+    if not records:
+        return []
+
+    df = pd.DataFrame(records)
+    if "Time Created" not in df.columns:
+        return []
+
+    df["_ts"] = pd.to_datetime(df["Time Created"], format="%b %d, %Y %I:%M %p", errors="coerce")
+    df = df.dropna(subset=["_ts"])
+    if df.empty:
+        return []
+
+    fmt_map = {
+        "minutes": "%Y-%m-%d %H:%M",
+        "hourly": "%Y-%m-%d %H:00",
+        "daily": "%Y-%m-%d",
+        "monthly": "%Y-%m",
+        "quarterly": None,  # handled separately
+    }
+
+    if granularity == "quarterly":
+        df["_bucket"] = df["_ts"].dt.to_period("Q").astype(str)
+    else:
+        fmt = fmt_map.get(granularity, "%Y-%m-%d")
+        df["_bucket"] = df["_ts"].dt.strftime(fmt)
+
+    counts = df.groupby("_bucket").size().reset_index(name="Count")
+    counts.columns = ["Period", "Count"]
+    counts = counts.sort_values("Period")
+    return counts.to_dict(orient="records")
+
+
+@app.post("/api/user-activity")
+async def get_user_activity(req: UserActivityRequest):
+    """Search for a user's activity log across ALL deployments."""
+    async with httpx.AsyncClient(verify=False, timeout=90) as client:
+        token, _ = await ensure_token(client)
+        deps = _cache.get("deployments", [])
+        if not deps:
+            raise HTTPException(400, "No deployments. Call /api/auth first.")
+
+        tz_offset_ms = 3600_000
+        adj_start = req.start_ms - tz_offset_ms
+        adj_end = req.end_ms - tz_offset_ms + 59_000
+
+        username = req.username.strip()
+        if not username:
+            raise HTTPException(400, "Username is required.")
+
+        print(f"[USER-ACT] Searching '{username}' across {len(deps)} deployments...")
+
+        # Search all deployments in parallel
+        tasks = [
+            _search_user_events(client, dep, username, adj_start, adj_end, token)
+            for dep in deps if dep.get("_resolved_url")
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Merge all events
+        all_events = []
+        for r in results:
+            if isinstance(r, list):
+                all_events.extend(r)
+
+        records = process_events(all_events)
+        print(f"[USER-ACT] Total: {len(records)} events found for '{username}'")
+
+        # Timeline grouping
+        timeline = _group_timeline(records, req.granularity)
+
+        # Breakdowns
+        activity_by_client = []
+        event_types = []
+        data_sources = []
+        source_countries = []
+
+        if records:
+            df = pd.DataFrame(records)
+
+            def _top(col, label, n=15):
+                if col not in df.columns:
+                    return []
+                s = df[col].replace("", pd.NA).dropna()
+                if s.empty:
+                    return []
+                c = s.value_counts().head(n).reset_index()
+                c.columns = [label, "Count"]
+                return c.to_dict(orient="records")
+
+            activity_by_client = _top("Deployment", "Client", 20)
+            event_types = _top("Event Name", "Event Name", 15)
+            data_sources = _top("Data Source", "Data Source", 10)
+            source_countries = _top("Source Country", "Source Country", 10)
+
+        return {
+            "username": username,
+            "total": len(records),
+            "clients_active": len(set(r.get("Deployment", "") for r in records)),
+            "records": records,
+            "timeline": timeline,
+            "activity_by_client": activity_by_client,
+            "event_types": event_types,
+            "data_sources": data_sources,
+            "source_countries": source_countries,
+        }
 
 
 if __name__ == "__main__":
