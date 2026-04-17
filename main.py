@@ -269,25 +269,16 @@ def filter_alarms(alarms: list[dict], statuses: list[str], suppressed: str,
                   start_ms: int, end_ms: int) -> list[dict]:
     allowed = set(s.lower().replace(" ", "_") for s in statuses)
 
-    # CRITICAL: Browser sends WAT (UTC+1) timestamps, but alarm timestamps are UTC.
-    # Shift filter bounds by -1h to align, exactly as the original Streamlit app does.
-    tz_offset_ms = 3600_000  # 1 hour in ms
-    filter_start = start_ms - tz_offset_ms
-    filter_end = end_ms - tz_offset_ms + 59_000  # +59s for end-of-minute inclusion
-
     print(f"[FILTER] Input: {len(alarms)} alarms, statuses={statuses}, suppressed={suppressed}")
-    print(f"[FILTER] Raw range: {start_ms} to {end_ms}")
-    print(f"[FILTER] Adjusted range (UTC): {filter_start} to {filter_end}")
+    print(f"[FILTER] Time range ms: {start_ms} to {end_ms}")
 
     dropped_status = 0
     dropped_suppressed = 0
     dropped_time = 0
-    unique_statuses = set()
 
     filtered = []
     for a in alarms:
         status = str(a.get("status", "open")).lower().replace(" ", "_")
-        unique_statuses.add(status)
         if status not in allowed:
             dropped_status += 1
             continue
@@ -299,9 +290,9 @@ def filter_alarms(alarms: list[dict], statuses: list[str], suppressed: str,
             dropped_suppressed += 1
             continue
 
-        # Filter by timestamp_received (primary, matches Streamlit original)
-        # Also handle ISO 8601 string timestamps
-        ts_received = a.get("timestamp_received", 0)
+        # Filter by timestamp_received — browser sends UTC epoch, alarms are UTC epoch
+        ts_received = a.get("timestamp_received")
+        # Handle ISO string timestamps
         if isinstance(ts_received, str):
             try:
                 parsed = datetime.datetime.fromisoformat(ts_received.replace('Z', '+00:00'))
@@ -310,20 +301,15 @@ def filter_alarms(alarms: list[dict], statuses: list[str], suppressed: str,
                 ts_received = 0
 
         if isinstance(ts_received, (int, float)) and ts_received > 0:
-            if ts_received < filter_start or ts_received > filter_end:
+            if ts_received < start_ms or ts_received > end_ms:
                 dropped_time += 1
                 continue
-        # If no valid timestamp_received, include alarm anyway (don't drop unknowns)
+        # If no valid timestamp_received, include the alarm (don't drop unknowns)
 
         filtered.append(a)
 
-    print(f"[FILTER] Unique statuses: {unique_statuses}")
     print(f"[FILTER] Dropped: status={dropped_status}, suppressed={dropped_suppressed}, time={dropped_time}")
     print(f"[FILTER] Output: {len(filtered)} alarms")
-
-    from collections import Counter
-    strats = Counter(str(a.get("rule_strategy", a.get("strategy", a.get("rule", {}).get("strategy", "?")))) for a in filtered)
-    print(f"[FILTER] Strategy counts: {dict(strats.most_common(15))}")
 
     return filtered
 
