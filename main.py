@@ -347,12 +347,11 @@ def process_alarms(alarms: list[dict]) -> list[dict]:
             sources.append(str(a["source_name"]))
         sources = list(dict.fromkeys(sources))
 
-        # Destinations
+        # Destinations — ONLY use alarm_destination_names (matches AV UI)
+        # Do NOT fall back to destination_name — AV UI shows "No values found" when empty
         dests = []
         for raw in a.get("alarm_destination_names", []):
             dests.append(str(raw))
-        if not dests and a.get("destination_name"):
-            dests.append(str(a["destination_name"]))
         dests = list(dict.fromkeys(dests))
 
         # Priority
@@ -581,7 +580,7 @@ async def get_alarms(req: AlarmRequest):
                     exploded = src_series.astype(str).str.split(",").explode().str.strip()
                     exploded = exploded[exploded != ""]
                     if not exploded.empty:
-                        src_counts = exploded.value_counts().head(10).reset_index()
+                        src_counts = exploded.value_counts().reset_index()
                         src_counts.columns = ["Source", "Count"]
                         top_sources = src_counts.to_dict(orient="records")
 
@@ -592,7 +591,7 @@ async def get_alarms(req: AlarmRequest):
                     exploded = dst_series.astype(str).str.split(",").explode().str.strip()
                     exploded = exploded[exploded != ""]
                     if not exploded.empty:
-                        dst_counts = exploded.value_counts().head(10).reset_index()
+                        dst_counts = exploded.value_counts().reset_index()
                         dst_counts.columns = ["Destination", "Count"]
                         top_dests = dst_counts.to_dict(orient="records")
 
