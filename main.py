@@ -277,12 +277,18 @@ def filter_alarms(alarms: list[dict], statuses: list[str], suppressed: str,
             continue
         if suppressed == "Suppressed" and not is_sup:
             continue
-        # Use timestamp_occured for filtering (matches the API query field)
-        # Do NOT re-filter by timestamp_received — it can differ and drop valid alarms
-        ts = a.get("timestamp_occured", a.get("timestamp_occurred", 0))
-        if isinstance(ts, (int, float)) and ts > 0:
-            if ts < start_ms or ts > end_ms:
-                continue
+        # Accept alarm if EITHER timestamp is in range (covers both occurred and received)
+        ts_received = a.get("timestamp_received", 0)
+        ts_occured = a.get("timestamp_occured", a.get("timestamp_occurred", 0))
+        in_range = False
+        for ts in (ts_received, ts_occured):
+            if isinstance(ts, (int, float)) and ts > 0:
+                if start_ms <= ts <= end_ms:
+                    in_range = True
+                    break
+        # If neither timestamp is set, include the alarm anyway
+        if not in_range and (ts_received or ts_occured):
+            continue
         filtered.append(a)
     return filtered
 
