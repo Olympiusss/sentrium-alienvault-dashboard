@@ -501,9 +501,12 @@ async def get_alarms(req: AlarmRequest):
         if not deps:
             raise HTTPException(400, "No deployments. Call /api/auth first.")
 
-        # Widen time range: 7-day pre-buffer + 1-day post-buffer + 1h TZ
+        # Widen time range: 30-day pre-buffer + 1-day post-buffer + 1h TZ
+        # AV UI filters by "Time Received" but API only queries "timestamp_occured".
+        # Alarms (e.g. NUIX) can be RECEIVED weeks after they OCCURRED.
+        # 30-day pre-buffer ensures we capture late-arriving alarms; post-filter narrows back.
         tz_offset_ms = 3600_000  # 1 hour in ms
-        pre_buffer_ms = 7 * 86400_000
+        pre_buffer_ms = 30 * 86400_000  # 30 days
         post_buffer_ms = 1 * 86400_000
         adj_start = req.start_ms - pre_buffer_ms - tz_offset_ms
         adj_end = req.end_ms + post_buffer_ms - tz_offset_ms + 59_000
