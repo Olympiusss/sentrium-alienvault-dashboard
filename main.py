@@ -277,9 +277,11 @@ def filter_alarms(alarms: list[dict], statuses: list[str], suppressed: str,
             continue
         if suppressed == "Suppressed" and not is_sup:
             continue
-        received = a.get("timestamp_received")
-        if isinstance(received, (int, float)) and received > 0:
-            if received < start_ms or received > end_ms:
+        # Use timestamp_occured for filtering (matches the API query field)
+        # Do NOT re-filter by timestamp_received — it can differ and drop valid alarms
+        ts = a.get("timestamp_occured", a.get("timestamp_occurred", 0))
+        if isinstance(ts, (int, float)) and ts > 0:
+            if ts < start_ms or ts > end_ms:
                 continue
         filtered.append(a)
     return filtered
@@ -525,9 +527,9 @@ async def get_alarms(req: AlarmRequest):
                 sc.columns = ["Strategy", "Count"]
                 strategy_counts = sc.to_dict(orient="records")
 
-            # Method breakdown (top 10)
+            # Method breakdown (ALL methods, not capped)
             if "Method" in df.columns and not df["Method"].empty:
-                mc = df["Method"].value_counts().head(10).reset_index()
+                mc = df["Method"].value_counts().reset_index()
                 mc.columns = ["Method", "Count"]
                 method_counts = mc.to_dict(orient="records")
 

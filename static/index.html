@@ -130,7 +130,7 @@
                     </select>
                 </div>
             </div>
-            <button class="btn-primary full-width" onclick="fetchAlarms()">⚡ Fetch & Visualize Alarms</button>
+            <button id="alarm-fetch-btn" class="btn-primary full-width" onclick="fetchAlarms()">⚡ Fetch & Visualize Alarms</button>
 
             <!-- Alarm Results -->
             <div id="alarm-results" class="hidden">
@@ -429,6 +429,9 @@
 
     // ═══ ALARMS ═══
     async function fetchAlarms() {
+        const btn = document.getElementById('alarm-fetch-btn');
+        btn.disabled = true;
+        btn.textContent = '⏳ Fetching Alarms...';
         showStatus('⚡ Fetching alarms from all deployments in parallel...');
         const statuses = [...document.querySelectorAll('#tab-alarms .checkbox-group input:checked')].map(c => c.value);
         const req = buildRequest(statuses, 'alarm-suppressed');
@@ -496,6 +499,8 @@
         } catch (e) {
             showStatus('❌ Error: ' + e.message, 'error');
         }
+        btn.disabled = false;
+        btn.textContent = '⚡ Fetch & Visualize Alarms';
     }
 
     // ═══ EVENTS ═══
