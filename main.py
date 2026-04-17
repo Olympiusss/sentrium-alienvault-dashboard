@@ -321,15 +321,32 @@ def process_alarms(alarms: list[dict]) -> list[dict]:
         if a.get("source_canonical") and a.get("source_name"):
             uuid_map[str(a["source_canonical"])] = str(a["source_name"])
 
+    # Diagnostic: dump source fields from first alarm
+    if alarms:
+        sample = alarms[0]
+        print(f"[PROCESS] Sample alarm source fields:")
+        print(f"  alarm_sources = {sample.get('alarm_sources', 'MISSING')}")
+        print(f"  alarm_source_names = {sample.get('alarm_source_names', 'MISSING')}")
+        print(f"  source_name = {sample.get('source_name', 'MISSING')}")
+        print(f"  source_canonical = {sample.get('source_canonical', 'MISSING')}")
+        print(f"  alarm_destination_names = {sample.get('alarm_destination_names', 'MISSING')}")
+
     records = []
     for a in alarms:
         rule = a.get("rule", {})
-        # Sources
+        # Sources — use alarm_source_names (human-readable, matches AV UI)
+        # Do NOT use alarm_sources (UUIDs) + resolution — causes NUIX and other sources to be missed
         sources = []
-        for raw in a.get("alarm_sources", []):
-            raw = str(raw)
-            sources.append(uuid_map.get(raw, raw))
-        if not sources and a.get("source_name"):
+        if a.get("alarm_source_names") and isinstance(a["alarm_source_names"], list):
+            for name in a["alarm_source_names"]:
+                if name:
+                    sources.append(str(name))
+        elif a.get("alarm_sources"):
+            # Fallback: try UUID resolution if alarm_source_names not available
+            for raw in a["alarm_sources"]:
+                raw = str(raw)
+                sources.append(uuid_map.get(raw, raw))
+        elif a.get("source_name"):
             sources.append(str(a["source_name"]))
         sources = list(dict.fromkeys(sources))
 
