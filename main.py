@@ -258,8 +258,9 @@ async def _fetch_alarms_one(client: httpx.AsyncClient, dep_url: str, token: str,
                 page_url = next_link if next_link.startswith("http") else dep_url.rstrip("/") + next_link
             else:
                 page_url = None
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[ALARM-FETCH] {dep_name}: ERROR - {exc}")
+    print(f"[ALARM-FETCH] {dep_name}: fetched {len(all_alarms)} alarms (pages exhausted)")
     return all_alarms
 
 
@@ -267,17 +268,30 @@ async def _fetch_alarms_one(client: httpx.AsyncClient, dep_url: str, token: str,
 def filter_alarms(alarms: list[dict], statuses: list[str], suppressed: str,
                   start_ms: int, end_ms: int) -> list[dict]:
     allowed = set(s.lower().replace(" ", "_") for s in statuses)
+    print(f"[FILTER] Input: {len(alarms)} alarms, statuses={statuses}, suppressed={suppressed}")
+    print(f"[FILTER] Time range: {start_ms} to {end_ms}")
+
+    # Count drop reasons
+    dropped_status = 0
+    dropped_suppressed = 0
+    dropped_time = 0
+    unique_statuses = set()
+
     filtered = []
     for a in alarms:
         status = str(a.get("status", "open")).lower().replace(" ", "_")
+        unique_statuses.add(status)
         if status not in allowed:
+            dropped_status += 1
             continue
         is_sup = a.get("suppressed", False)
         if suppressed == "Not Suppressed" and is_sup:
+            dropped_suppressed += 1
             continue
         if suppressed == "Suppressed" and not is_sup:
+            dropped_suppressed += 1
             continue
-        # Accept alarm if EITHER timestamp is in range (covers both occurred and received)
+        # Accept alarm if EITHER timestamp is in range
         ts_received = a.get("timestamp_received", 0)
         ts_occured = a.get("timestamp_occured", a.get("timestamp_occurred", 0))
         in_range = False
@@ -286,10 +300,20 @@ def filter_alarms(alarms: list[dict], statuses: list[str], suppressed: str,
                 if start_ms <= ts <= end_ms:
                     in_range = True
                     break
-        # If neither timestamp is set, include the alarm anyway
         if not in_range and (ts_received or ts_occured):
+            dropped_time += 1
             continue
         filtered.append(a)
+
+    print(f"[FILTER] Unique statuses in data: {unique_statuses}")
+    print(f"[FILTER] Dropped: status={dropped_status}, suppressed={dropped_suppressed}, time={dropped_time}")
+    print(f"[FILTER] Output: {len(filtered)} alarms")
+
+    # Strategy breakdown for debugging
+    from collections import Counter
+    strats = Counter(str(a.get("rule_strategy", a.get("strategy", a.get("rule", {}).get("strategy", "?")))) for a in filtered)
+    print(f"[FILTER] Strategy counts: {dict(strats.most_common(15))}")
+
     return filtered
 
 
