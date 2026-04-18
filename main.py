@@ -309,12 +309,10 @@ def process_alarms(alarms: list[dict]) -> list[dict]:
         elif a.get("source_name"):
             sources.append(str(a["source_name"]))
         sources = list(dict.fromkeys(sources))
-        # Destinations — ONLY use alarm_destination_names (matches AV UI)
-        # Do NOT fall back to destination_name — AV UI shows "No values found" when empty
+        # Destinations — AV UI "Destination" filter does NOT use alarm_destination_names.
+        # It uses internal asset resolution. alarm_destination_names contains stale data
+        # that doesn't match the UI. Leave empty to match AV UI behavior.
         dests = []
-        for raw in a.get("alarm_destination_names", []):
-            dests.append(str(raw))
-        dests = list(dict.fromkeys(dests))
         # Priority
         priority = a.get("priority_label", "")
         if not priority:
