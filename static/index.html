@@ -19,7 +19,6 @@
         <div class="curtain-left"></div>
         <div class="curtain-right"></div>
     </div>
-
     <!-- ═══ TOTP LOGIN GATE ═══ -->
     <div id="login-gate">
         <div class="login-wrapper">
@@ -47,7 +46,6 @@
             </div>
         </div>
     </div>
-
     <!-- ═══ MAIN DASHBOARD ═══ -->
     <div id="dashboard" class="hidden">
         <!-- Header -->
@@ -64,12 +62,10 @@
         <div class="dash-subtitle">
             <span>Enterprise Alarm Visualizer & Report Builder</span>
         </div>
-
         <!-- Status bar -->
         <div id="status-bar" class="status-bar hidden">
             <span id="status-text"></span>
         </div>
-
         <!-- Global Controls -->
         <div class="controls-row">
             <div class="control-group">
@@ -89,7 +85,6 @@
                 <input type="time" id="end-time" value="23:59">
             </div>
         </div>
-
         <div class="controls-row">
             <button class="btn-secondary" id="auth-btn" onclick="authenticate()">
                 ⚡ 1. Authenticate & Fetch Clients
@@ -99,16 +94,13 @@
                 <select id="dep-select"><option value="-1">All Clients</option></select>
             </div>
         </div>
-
         <hr class="divider">
-
         <!-- Tabs -->
         <div class="tabs">
             <button class="tab active" onclick="switchTab('alarms')">⚡ Alarms Dashboard</button>
             <button class="tab" onclick="switchTab('events')">🔷 Events Dashboard</button>
             <button class="tab" onclick="switchTab('user-activity')">👤 User Activity Log</button>
         </div>
-
         <!-- ═══ ALARMS TAB ═══ -->
         <div id="tab-alarms" class="tab-panel">
             <h2 class="section-title">⚡ Alarms Filters</h2>
@@ -131,7 +123,6 @@
                 </div>
             </div>
             <button id="alarm-fetch-btn" class="btn-primary full-width" onclick="fetchAlarms()">⚡ Fetch & Visualize Alarms</button>
-
             <!-- Alarm Results -->
             <div id="alarm-results" class="hidden">
                 <div class="metrics-row" id="alarm-metrics"></div>
@@ -139,11 +130,9 @@
                     <canvas id="chart-strategy" width="400" height="300"></canvas>
                     <canvas id="chart-intent" width="400" height="300"></canvas>
                 </div>
-
                 <!-- Alarm Categorization -->
                 <hr class="divider">
                 <h2 class="section-title">📊 Alarm Categorization</h2>
-
                 <!-- Row 1: Intent / Strategy / Method -->
                 <div class="data-row" style="display:flex;gap:20px;margin:20px 0;flex-wrap:wrap;">
                     <div style="flex:1;min-width:200px;">
@@ -159,7 +148,6 @@
                         <div id="method-table-wrap"></div>
                     </div>
                 </div>
-
                 <!-- Row 2: Priority / Sources / Destinations -->
                 <div class="data-row" style="display:flex;gap:20px;margin:20px 0;flex-wrap:wrap;">
                     <div style="flex:1;min-width:200px;">
@@ -175,7 +163,6 @@
                         <div id="dests-table-wrap"></div>
                     </div>
                 </div>
-
                 <!-- Specialized Extractions -->
                 <hr class="divider">
                 <h2 class="section-title">🔍 Specialized Extractions</h2>
@@ -201,14 +188,12 @@
                     <p>Most frequent destination IPs / Hosts:</p>
                     <div id="ext-dests-table-wrap"></div>
                 </div>
-
                 <hr class="divider">
                 <h3>📋 Detailed Alarm Intelligence</h3>
                 <div id="alarms-table-wrap"></div>
                 <button class="btn-primary" onclick="exportExcel()" id="export-btn">📥 Download Excel Report</button>
             </div>
         </div>
-
         <!-- ═══ EVENTS TAB ═══ -->
         <div id="tab-events" class="tab-panel hidden">
             <h2 class="section-title">🔷 Events Filters</h2>
@@ -230,19 +215,13 @@
                 </div>
             </div>
             <div class="controls-row">
-                <button class="btn-primary" onclick="fetchEvents(0)" style="flex:1;">⚡ Fetch & Visualize Events</button>
-                <button class="btn-secondary" onclick="fetchEvents(currentEventPage+1)" style="flex:1;" id="load-more-events-btn" disabled>
-                    ➕ Load Next Page
-                </button>
+                <button class="btn-primary" id="event-fetch-btn" onclick="fetchEvents()" style="flex:1;">⚡ Fetch & Visualize Events</button>
             </div>
-
             <div id="event-results" class="hidden">
                 <div class="metrics-row" id="event-metrics"></div>
-
                 <!-- Event Categorization -->
                 <hr class="divider">
                 <h2 class="section-title">📊 Event Categorization</h2>
-
                 <!-- Row 1: Data Source / Event Name / Source User -->
                 <div class="data-row" style="display:flex;gap:20px;margin:20px 0;flex-wrap:wrap;">
                     <div style="flex:1;min-width:250px;">
@@ -258,7 +237,6 @@
                         <div id="evt-sourceuser-wrap"></div>
                     </div>
                 </div>
-
                 <!-- Row 2: Sensor / Destination Port -->
                 <div class="data-row" style="display:flex;gap:20px;margin:20px 0;flex-wrap:wrap;">
                     <div style="flex:1;min-width:250px;">
@@ -270,7 +248,6 @@
                         <div id="evt-destport-wrap"></div>
                     </div>
                 </div>
-
                 <!-- Row 3: Source Country / Destination Country -->
                 <div class="data-row" style="display:flex;gap:20px;margin:20px 0;flex-wrap:wrap;">
                     <div style="flex:1;min-width:250px;">
@@ -282,19 +259,16 @@
                         <div id="evt-dstcountry-wrap"></div>
                     </div>
                 </div>
-
                 <!-- Detailed Event Intelligence -->
                 <hr class="divider">
                 <h3>📋 Detailed Event Intelligence</h3>
                 <div id="events-table-wrap"></div>
             </div>
         </div>
-
         <!-- ═══ USER ACTIVITY TAB ═══ -->
         <div id="tab-user-activity" class="tab-panel hidden">
             <h2 class="section-title">👤 User Activity Log</h2>
             <p style="color:#8899aa;margin-bottom:20px;">Search for a specific user's activity on the selected client. Start typing to see suggestions from known users.</p>
-
             <div class="controls-row">
                 <div class="control-group" style="flex:2;position:relative;">
                     <label>Username</label>
@@ -315,17 +289,14 @@
             <div class="controls-row">
                 <button class="btn-primary" onclick="fetchUserActivity()" style="flex:1;">🔍 Search User Activity</button>
             </div>
-
             <div id="ua-results" class="hidden">
                 <div class="metrics-row" id="ua-metrics"></div>
-
                 <!-- Timeline Chart -->
                 <hr class="divider">
                 <h2 class="section-title">📈 Activity Timeline</h2>
                 <div style="background:#0d1b2a;border-radius:12px;padding:20px;margin:20px 0;">
                     <canvas id="ua-timeline-chart" height="100"></canvas>
                 </div>
-
                 <!-- Breakdowns -->
                 <hr class="divider">
                 <h2 class="section-title">📊 Activity Breakdown</h2>
@@ -349,7 +320,6 @@
                         <div id="ua-countries-wrap"></div>
                     </div>
                 </div>
-
                 <!-- Full Activity Log -->
                 <hr class="divider">
                 <h3>📋 Full Activity Log</h3>
@@ -357,7 +327,6 @@
             </div>
         </div>
     </div>
-
     <script>
     // ═══ STATE ═══
     let currentEventPage = 0;
@@ -368,14 +337,12 @@
     let chartIntent = null;
     let uaTimelineChart = null;
     let lastAlarmRequest = null;
-
     // Set default dates
     const today = new Date();
     const weekAgo = new Date(today);
     weekAgo.setDate(weekAgo.getDate() - 7);
     document.getElementById('end-date').value = today.toISOString().split('T')[0];
     document.getElementById('start-date').value = weekAgo.toISOString().split('T')[0];
-
     // ═══ TOTP ═══
     async function verifyTOTP() {
         const code = document.getElementById('totp-input').value.trim();
@@ -394,11 +361,9 @@
             }
         } catch (e) { showError('totp-error', 'Connection error.'); }
     }
-
     document.getElementById('totp-input').addEventListener('keypress', (e) => {
         if (e.key === 'Enter') verifyTOTP();
     });
-
     // ═══ AUTH ═══
     async function authenticate() {
         const btn = document.getElementById('auth-btn');
@@ -426,7 +391,6 @@
         btn.disabled = false;
         btn.textContent = '⚡ 1. Authenticate & Fetch Clients';
     }
-
     // ═══ ALARMS ═══
     async function fetchAlarms() {
         const btn = document.getElementById('alarm-fetch-btn');
@@ -436,16 +400,13 @@
         const statuses = [...document.querySelectorAll('#tab-alarms .checkbox-group input:checked')].map(c => c.value);
         const req = buildRequest(statuses, 'alarm-suppressed');
         lastAlarmRequest = req;
-
         try {
             const r = await fetch('/api/alarms', {
                 method: 'POST', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify(req)
             });
             const data = await r.json();
-
             document.getElementById('alarm-results').classList.remove('hidden');
-
             // Metrics (add High/Medium priority counts)
             const highCount = (data.priority_counts || []).find(p => p.Priority === 'High');
             const medCount = (data.priority_counts || []).find(p => p.Priority === 'Medium');
@@ -456,37 +417,28 @@
                 <div class="metric"><div class="metric-value" style="color:#ffaa00;">${medCount ? medCount.Count : 0}</div><div class="metric-label">🟡 Medium Priority</div></div>
             `;
             document.getElementById('alarm-metrics').innerHTML = metricsHtml;
-
             // Charts
             renderPieChart('chart-strategy', data.records, 'Strategy', 'Strategy Breakdown');
             renderPieChart('chart-intent', data.records, 'Intent', 'Intent Breakdown');
-
             // Alarm Categorization tables
             renderTable('intent-table-wrap', data.intent_counts || [], ['Intent', 'Count']);
             renderTable('strategy-table-wrap', data.strategy_counts || [], ['Strategy', 'Count']);
             renderTable('method-table-wrap', data.method_counts || [], ['Method', 'Count']);
-
             // Priority table
             renderTable('priority-table-wrap', data.priority_counts || [], ['Priority', 'Count']);
-
             // Top Sources table
             renderTable('sources-table-wrap', data.top_sources || [], ['Source', 'Count']);
-
             // Top Destinations table
             renderTable('dests-table-wrap', data.top_destinations || [], ['Destination', 'Count']);
-
             // Specialized Extractions
             const fl = data.failed_logons || [];
             document.getElementById('failed-count').textContent = `Found ${fl.length} failed logon type(s).`;
             renderTable('failed-table-wrap', fl, ['Failed Logon Type', 'Count', 'Destination Username']);
-
             const ua = data.user_activities || [];
             document.getElementById('user-count').textContent = `Found ${ua.length} user activity type(s).`;
             renderTable('user-table-wrap', ua, ['User Activity Type', 'Count', 'Destination Username']);
-
             renderTable('ext-sources-table-wrap', data.top_sources || [], ['Source', 'Count']);
             renderTable('ext-dests-table-wrap', data.top_destinations || [], ['Destination', 'Count']);
-
             // Detailed Alarm Intelligence table (DataTables)
             if (alarmDT) { alarmDT.destroy(); alarmDT = null; }
             renderTable('alarms-table-wrap', data.records, ['Time', 'Alarm Summary', 'Intent', 'Strategy', 'Priority', 'Status', 'Sources', 'Destinations', 'Deployment']);
@@ -494,7 +446,6 @@
                 pageLength: 50, order: [[0, 'desc']],
                 language: { search: "🔍 Filter:", lengthMenu: "Show _MENU_" }
             });
-
             showStatus(`✅ Loaded ${data.total} alarms from ${data.summary.length} deployments.`, 'success');
         } catch (e) {
             showStatus('❌ Error: ' + e.message, 'error');
@@ -502,35 +453,29 @@
         btn.disabled = false;
         btn.textContent = '⚡ Fetch & Visualize Alarms';
     }
-
     // ═══ EVENTS ═══
-    async function fetchEvents(page) {
-        if (page === 0) currentEventPage = 0;
-        showStatus(`⚡ Fetching events (page ${page + 1})...`);
+    async function fetchEvents() {
+        const btn = document.getElementById('event-fetch-btn');
+        btn.disabled = true;
+        btn.textContent = '⏳ Analyzing All Events...';
+        showStatus('⚡ Fetching and analyzing all events across all pages — this may take a moment...');
         const req = {
             ...buildRequest([], 'event-suppressed'),
             time_field: document.getElementById('event-time-field').value,
-            page: page
         };
-
         try {
             const r = await fetch('/api/events', {
                 method: 'POST', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify(req)
             });
             const data = await r.json();
-
             document.getElementById('event-results').classList.remove('hidden');
-
-            // Metrics
+            // Metrics — only show total events
             const evtTotal = (data.total || 0);
-            const evtLoaded = (data.records || []).length;
             document.getElementById('event-metrics').innerHTML = `
                 <div class="metric"><div class="metric-value">${evtTotal.toLocaleString()}</div><div class="metric-label">Total Events</div></div>
-                <div class="metric"><div class="metric-value">${evtLoaded.toLocaleString()}</div><div class="metric-label">Events Loaded</div></div>
             `;
-
-            // Event Categorization tables
+            // Event Categorization tables (aggregated from ALL pages)
             renderTable('evt-datasource-wrap', data.data_sources || [], ['Data Source', 'Count']);
             renderTable('evt-eventname-wrap', data.event_names || [], ['Event Name', 'Count']);
             renderTable('evt-sourceuser-wrap', data.source_users || [], ['Source User', 'Count']);
@@ -538,35 +483,21 @@
             renderTable('evt-destport-wrap', data.dest_ports || [], ['Destination Port', 'Count']);
             renderTable('evt-srccountry-wrap', data.source_countries || [], ['Source Country', 'Count']);
             renderTable('evt-dstcountry-wrap', data.dest_countries || [], ['Destination Country', 'Count']);
-
-            if (page === 0) {
-                if (eventDT) { eventDT.destroy(); eventDT = null; }
-                renderTable('events-table-wrap', data.records,
-                    ['Time Created', 'Event Name', 'Data Source', 'Source User', 'Sensor', 'Destination Port', 'Source Country', 'Destination Country', 'Deployment']);
-                eventDT = $('#events-table-wrap table').DataTable({
-                    pageLength: 50, order: [[0, 'desc']],
-                    language: { search: "🔍 Filter:", lengthMenu: "Show _MENU_" }
-                });
-            } else {
-                // Append rows
-                data.records.forEach(rec => {
-                    eventDT.row.add([rec['Time Created'], rec['Event Name'], rec['Data Source'],
-                        rec['Source User'], rec['Sensor'], rec['Destination Port'],
-                        rec['Source Country'], rec['Destination Country'],
-                        rec['Deployment']]).draw(false);
-                });
-            }
-
-            currentEventPage = data.page;
-            const moreBtn = document.getElementById('load-more-events-btn');
-            moreBtn.disabled = (data.page + 1 >= data.total_pages);
-
-            showStatus(`✅ Loaded ${data.records.length} events (page ${data.page + 1}/${data.total_pages}).`, 'success');
+            // Detail table (sample from page 0)
+            if (eventDT) { eventDT.destroy(); eventDT = null; }
+            renderTable('events-table-wrap', data.records,
+                ['Time Created', 'Event Name', 'Data Source', 'Source User', 'Sensor', 'Destination Port', 'Source Country', 'Destination Country', 'Deployment']);
+            eventDT = $('#events-table-wrap table').DataTable({
+                pageLength: 50, order: [[0, 'desc']],
+                language: { search: "🔍 Filter:", lengthMenu: "Show _MENU_" }
+            });
+            showStatus(`✅ Analysis complete — ${evtTotal.toLocaleString()} events aggregated.`, 'success');
         } catch (e) {
             showStatus('❌ Event error: ' + e.message, 'error');
         }
+        btn.disabled = false;
+        btn.textContent = '⚡ Fetch & Visualize Events';
     }
-
     // ═══ EXPORT ═══
     async function exportExcel() {
         if (!lastAlarmRequest) return;
@@ -588,7 +519,6 @@
             showStatus('❌ Export error: ' + e.message, 'error');
         }
     }
-
     // ═══ HELPERS ═══
     function buildRequest(statuses, suppressedId) {
         const sd = document.getElementById('start-date').value;
@@ -603,7 +533,6 @@
             deployment_index: parseInt(document.getElementById('dep-select').value),
         };
     }
-
     function renderTable(containerId, records, columns) {
         const el = document.getElementById(containerId);
         if (!records.length) { el.innerHTML = '<p class="no-data">No data returned.</p>'; return; }
@@ -618,20 +547,16 @@
         html += '</tbody></table>';
         el.innerHTML = html;
     }
-
     function renderPieChart(canvasId, records, field, title) {
         const counts = {};
         records.forEach(r => { const v = r[field] || 'Unknown'; counts[v] = (counts[v] || 0) + 1; });
         const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 7);
         const labels = sorted.map(s => s[0]);
         const values = sorted.map(s => s[1]);
-
         const colors = ['#0022ff', '#2bbfff', '#ccff00', '#00cc88', '#ff6644', '#aa55ff', '#ffaa00'];
-
         const canvas = document.getElementById(canvasId);
         const existing = Chart.getChart(canvas);
         if (existing) existing.destroy();
-
         new Chart(canvas, {
             type: 'doughnut',
             data: { labels, datasets: [{ data: values, backgroundColor: colors.slice(0, values.length), borderWidth: 0 }] },
@@ -644,7 +569,6 @@
             }
         });
     }
-
     function showStatus(msg, type = 'info') {
         const bar = document.getElementById('status-bar');
         const text = document.getElementById('status-text');
@@ -653,28 +577,24 @@
         text.textContent = msg;
         if (type === 'success') setTimeout(() => bar.classList.add('hidden'), 5000);
     }
-
     function showError(id, msg) {
         const el = document.getElementById(id);
         el.textContent = msg;
         el.classList.remove('hidden');
         setTimeout(() => el.classList.add('hidden'), 4000);
     }
-
     function switchTab(name) {
         document.querySelectorAll('.tabs:not(#extract-tabs) .tab').forEach(t => t.classList.remove('active'));
         document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
         document.getElementById('tab-' + name).classList.remove('hidden');
         event.target.classList.add('active');
     }
-
     function switchExtractTab(name) {
         document.querySelectorAll('#extract-tabs .tab').forEach(t => t.classList.remove('active'));
         document.querySelectorAll('.extract-panel').forEach(p => p.classList.add('hidden'));
         document.getElementById('extract-' + name).classList.remove('hidden');
         event.target.classList.add('active');
     }
-
     function showCelebration() {
         // Create confetti burst
         for (let i = 0; i < 50; i++) {
@@ -688,31 +608,26 @@
         }
         showStatus('🚀 Security Gateway Unlocked! Welcome to the Dashboard.', 'success');
     }
-
     // Remove curtain after animation
     setTimeout(() => {
         const curtain = document.getElementById('curtain');
         if (curtain) curtain.style.display = 'none';
     }, 2000);
-
     // ═══ USER ACTIVITY — Autocomplete ═══
     (function() {
         const input = document.getElementById('ua-username');
         const dropdown = document.getElementById('ua-autocomplete');
         let debounceTimer = null;
-
         input.addEventListener('input', function() {
             clearTimeout(debounceTimer);
             const q = this.value.trim();
             if (q.length < 2) { dropdown.style.display = 'none'; return; }
-
             debounceTimer = setTimeout(async () => {
                 try {
                     const depIdx = document.getElementById('dep-select').value;
                     const r = await fetch(`/api/known-users?q=${encodeURIComponent(q)}&deployment_index=${depIdx}`);
                     const data = await r.json();
                     if (!data.users || !data.users.length) { dropdown.style.display = 'none'; return; }
-
                     dropdown.innerHTML = data.users.map(u =>
                         `<div class="ac-item" style="padding:10px 14px;cursor:pointer;border-bottom:1px solid #1e2d3d;color:#e0e6f0;font-size:14px;"
                               onmouseover="this.style.background='#243447'"
@@ -725,33 +640,27 @@
                 } catch(e) { dropdown.style.display = 'none'; }
             }, 300);
         });
-
         // Close dropdown when clicking outside
         document.addEventListener('click', function(e) {
             if (!input.contains(e.target) && !dropdown.contains(e.target)) {
                 dropdown.style.display = 'none';
             }
         });
-
         // Allow Enter to search
         input.addEventListener('keydown', function(e) {
             if (e.key === 'Enter') { dropdown.style.display = 'none'; fetchUserActivity(); }
         });
     })();
-
     // ═══ USER ACTIVITY — Fetch & Render ═══
     async function fetchUserActivity() {
         const username = document.getElementById('ua-username').value.trim();
         if (!username) { showStatus('⚠️ Please enter a username.', 'error'); return; }
-
         const granularity = document.getElementById('ua-granularity').value;
         showStatus(`🔍 Searching for "${username}" across all clients...`);
-
         const sd = document.getElementById('start-date').value;
         const st = document.getElementById('start-time').value;
         const ed = document.getElementById('end-date').value;
         const et = document.getElementById('end-time').value;
-
         const req = {
             username: username,
             start_ms: new Date(`${sd}T${st}`).getTime(),
@@ -759,7 +668,6 @@
             granularity: granularity,
             deployment_index: parseInt(document.getElementById('dep-select').value),
         };
-
         try {
             const r = await fetch('/api/user-activity', {
                 method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -767,16 +675,13 @@
             });
             if (!r.ok) { const err = await r.json(); throw new Error(err.detail || 'Search failed'); }
             const data = await r.json();
-
             document.getElementById('ua-results').classList.remove('hidden');
-
             // Metrics
             document.getElementById('ua-metrics').innerHTML = `
                 <div class="metric"><div class="metric-value">${(data.total || 0).toLocaleString()}</div><div class="metric-label">Total Events</div></div>
                 <div class="metric"><div class="metric-value">${data.clients_active || 0}</div><div class="metric-label">Clients Active</div></div>
                 <div class="metric"><div class="metric-value">${(data.timeline || []).length}</div><div class="metric-label">${granularity.charAt(0).toUpperCase() + granularity.slice(1)} Periods</div></div>
             `;
-
             // Timeline Chart
             if (uaTimelineChart) { uaTimelineChart.destroy(); uaTimelineChart = null; }
             const timeline = data.timeline || [];
@@ -808,13 +713,11 @@
                     }
                 });
             }
-
             // Breakdown tables
             renderTable('ua-client-wrap', data.activity_by_client || [], ['Client', 'Count']);
             renderTable('ua-events-wrap', data.event_types || [], ['Event Name', 'Count']);
             renderTable('ua-datasource-wrap', data.data_sources || [], ['Data Source', 'Count']);
             renderTable('ua-countries-wrap', data.source_countries || [], ['Source Country', 'Count']);
-
             // Full Activity DataTable
             if (userActivityDT) { userActivityDT.destroy(); userActivityDT = null; }
             renderTable('ua-table-wrap', data.records || [],
@@ -823,13 +726,11 @@
                 pageLength: 50, order: [[0, 'desc']],
                 language: { search: "🔍 Filter:", lengthMenu: "Show _MENU_" }
             });
-
             showStatus(`✅ Found ${data.total} events for "${username}" across ${data.clients_active} client(s).`, 'success');
         } catch (e) {
             showStatus('❌ User activity error: ' + e.message, 'error');
         }
     }
-
     </script>
 </body>
 </html>
