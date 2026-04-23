@@ -568,8 +568,8 @@ async def get_alarms(req: AlarmRequest):
         }
 @app.post("/api/events")
 async def get_events(req: EventRequest):
-    """Fetch events with server-side filtering and categorization."""
-    async with httpx.AsyncClient(verify=False, timeout=60) as client:
+    """Fetch ALL event pages in parallel, aggregate counts server-side."""
+    async with httpx.AsyncClient(verify=False, timeout=120) as client:
         token, _ = await ensure_token(client)
         deps = _cache.get("deployments", [])
         if not deps:
@@ -583,120 +583,139 @@ async def get_events(req: EventRequest):
         else:
             dep = deps[req.deployment_index]
         if not dep or not dep.get("_resolved_url"):
-            return {"records": [], "total": 0, "page": 0, "total_pages": 0,
+            return {"records": [], "total": 0,
                     "data_sources": [], "event_names": [], "source_users": [],
                     "sensors": [], "dest_ports": [], "source_countries": [],
                     "dest_countries": []}
         dep_url = dep["_resolved_url"]
         dep_name = dep.get("name", "Global")
-        # Get deployment-specific token
         dep_token = await _get_deployment_token(client, dep_url)
         headers = {"Authorization": f"Bearer {dep_token or token}", "Content-Type": "application/json"}
-        params = {
+        url = urljoin(dep_url.rstrip("/") + "/", "/api/2.0/events")
+        base_params = {
             f"{req.time_field}_gte": adj_start,
             f"{req.time_field}_lte": adj_end,
             "sort": f"{req.time_field},desc",
             "size": 2500,
-            "page": req.page,
         }
         if req.suppressed == "Suppressed":
-            params["suppressed"] = "true"
+            base_params["suppressed"] = "true"
         elif req.suppressed == "Not Suppressed":
-            params["suppressed"] = "false"
-        url = urljoin(dep_url.rstrip("/") + "/", "/api/2.0/events")
-        print(f"[EVENTS] dep_url={dep_url}, final_url={url}")
-        try:
-            r = await client.get(url, headers=headers, params=params, timeout=30)
-            r.raise_for_status()
-            raw_text = r.text
-            data = r.json()
-            page_meta = data.get("page", {})
-            # Parse events with fallbacks
+            base_params["suppressed"] = "false"
+        def _parse_events(data):
+            """Extract event list from API response."""
             events = []
             if "_embedded" in data:
                 embedded = data["_embedded"]
-                # Try every key inside _embedded
                 for key in ("events", "eventResourceList", "eventResources"):
                     if key in embedded and isinstance(embedded[key], list):
                         events = embedded[key]
                         break
                 if not events:
-                    # Take the first list found in _embedded
                     for key, val in embedded.items():
                         if isinstance(val, list) and len(val) > 0:
                             events = val
-                            print(f"[EVENTS] Found events under _embedded.{key} ({len(val)} items)")
                             break
             elif "events" in data:
                 events = data["events"]
             elif isinstance(data, list):
                 events = data
-            print(f"[EVENTS] Response keys: {list(data.keys()) if isinstance(data, dict) else 'list'}")
-            if "_embedded" in data:
-                print(f"[EVENTS] _embedded keys: {list(data['_embedded'].keys())}")
-                for k, v in data["_embedded"].items():
-                    print(f"[EVENTS]   _embedded.{k}: type={type(v).__name__}, len={len(v) if isinstance(v, (list, dict)) else 'N/A'}")
-            print(f"[EVENTS] Parsed {len(events)} events, total={page_meta.get('totalElements', 0)}")
-            if events:
-                e0 = events[0]
-                print(f"[EVENTS] First event keys: {sorted(e0.keys())}")
-                # Dump sensor/data_source related fields
-                for fld in ("sensor_uuid", "sensor_name", "sensor", "source_asset_name",
-                            "plugin", "plugin_name", "data_source", "data_source_name",
-                            "source_country", "destination_country", "destination_port"):
-                    if fld in e0:
-                        print(f"[EVENTS]   {fld} = {e0[fld]}")
-            if len(events) == 0:
-                print(f"[EVENTS] EMPTY! First 500 chars of response: {raw_text[:500]}")
+            return events
+        def _aggregate_events(events, counters):
+            """Aggregate category counts from a batch of events (memory-efficient)."""
             for e in events:
+                ds = e.get("data_source_name") or e.get("plugin_name") or e.get("data_source") or ""
+                if ds:
+                    counters["data_source"][ds] = counters["data_source"].get(ds, 0) + 1
+                en = e.get("event_name") or e.get("name") or ""
+                if en:
+                    counters["event_name"][en] = counters["event_name"].get(en, 0) + 1
+                su = e.get("source_username") or e.get("source_user") or ""
+                if su:
+                    counters["source_user"][su] = counters["source_user"].get(su, 0) + 1
+                sn = e.get("sensor_name") or e.get("sensor_uuid") or ""
+                if sn:
+                    counters["sensor"][sn] = counters["sensor"].get(sn, 0) + 1
+                dp = str(e.get("destination_port") or "")
+                if dp:
+                    counters["dest_port"][dp] = counters["dest_port"].get(dp, 0) + 1
+                sc = _country_name(str(e.get("source_country") or ""))
+                if sc:
+                    counters["source_country"][sc] = counters["source_country"].get(sc, 0) + 1
+                dc = _country_name(str(e.get("destination_country") or ""))
+                if dc:
+                    counters["dest_country"][dc] = counters["dest_country"].get(dc, 0) + 1
+        try:
+            # ── Step 1: Fetch page 0 to get total pages + first batch ──
+            params_p0 = {**base_params, "page": 0}
+            r0 = await client.get(url, headers=headers, params=params_p0, timeout=30)
+            r0.raise_for_status()
+            data0 = r0.json()
+            page_meta = data0.get("page", {})
+            total_elements = page_meta.get("totalElements", 0)
+            total_pages = page_meta.get("totalPages", 0)
+            events_p0 = _parse_events(data0)
+            print(f"[EVENTS] Page 0: {len(events_p0)} events, total={total_elements}, pages={total_pages}")
+            # Initialize counters
+            counters = {
+                "data_source": {}, "event_name": {}, "source_user": {},
+                "sensor": {}, "dest_port": {}, "source_country": {}, "dest_country": {}
+            }
+            _aggregate_events(events_p0, counters)
+            # Keep page 0 events for the detail table
+            for e in events_p0:
                 e["_deployment_name"] = dep_name
-            records = process_events(events)
-            # Build categorization breakdowns
-            data_sources: list[dict] = []
-            event_names: list[dict] = []
-            source_users: list[dict] = []
-            sensors: list[dict] = []
-            dest_ports: list[dict] = []
-            source_countries: list[dict] = []
-            dest_countries: list[dict] = []
-            if records:
-                df = pd.DataFrame(records)
-                def _top_counts(col: str, label: str, n: int = 10) -> list[dict]:
-                    if col not in df.columns:
-                        return []
-                    series = df[col].replace("", pd.NA).dropna()
-                    if series.empty:
-                        return []
-                    counts = series.value_counts().head(n).reset_index()
-                    counts.columns = [label, "Count"]
-                    return counts.to_dict(orient="records")
-                data_sources = _top_counts("Data Source", "Data Source", 10)
-                event_names = _top_counts("Event Name", "Event Name", 10)
-                source_users = _top_counts("Source User", "Source User", 10)
-                sensors = _top_counts("Sensor", "Sensor", 10)
-                dest_ports = _top_counts("Destination Port", "Destination Port", 10)
-                source_countries = _top_counts("Source Country", "Source Country", 10)
-                dest_countries = _top_counts("Destination Country", "Destination Country", 10)
-                # Cache known users for autocomplete (per deployment + global)
-                if "Source User" in df.columns:
-                    users = set(str(u) for u in df["Source User"].replace("", pd.NA).dropna().unique() if u)
-                    _cache["known_users"].update(users)
-                    dep_key = f"known_users_{req.deployment_index}"
-                    if dep_key not in _cache:
-                        _cache[dep_key] = set()
-                    _cache[dep_key].update(users)
+            sample_records = process_events(events_p0)
+            # Cache known users
+            for e in events_p0:
+                su = e.get("source_username") or e.get("source_user") or ""
+                if su:
+                    _cache["known_users"].add(str(su))
+            # ── Step 2: Fetch remaining pages in parallel ──
+            if total_pages > 1:
+                sem = asyncio.Semaphore(10)  # Max 10 concurrent requests
+                async def _fetch_page(pg):
+                    async with sem:
+                        try:
+                            params = {**base_params, "page": pg}
+                            r = await client.get(url, headers=headers, params=params, timeout=30)
+                            r.raise_for_status()
+                            return _parse_events(r.json())
+                        except Exception as ex:
+                            print(f"[EVENTS] Page {pg} failed: {ex}")
+                            return []
+                remaining_pages = list(range(1, total_pages))
+                print(f"[EVENTS] Fetching {len(remaining_pages)} remaining pages in parallel...")
+                results = await asyncio.gather(*[_fetch_page(p) for p in remaining_pages])
+                for page_events in results:
+                    _aggregate_events(page_events, counters)
+                    # Also cache users from all pages
+                    for e in page_events:
+                        su = e.get("source_username") or e.get("source_user") or ""
+                        if su:
+                            _cache["known_users"].add(str(su))
+                print(f"[EVENTS] All pages aggregated. Counters: "
+                      f"ds={len(counters['data_source'])}, en={len(counters['event_name'])}, "
+                      f"su={len(counters['source_user'])}")
+            # ── Step 3: Build sorted category tables ──
+            def _sorted_counts(counter, label, n=10):
+                items = sorted(counter.items(), key=lambda x: x[1], reverse=True)[:n]
+                return [{label: k, "Count": v} for k, v in items]
+            # Also update per-deployment user cache
+            dep_key = f"known_users_{req.deployment_index}"
+            if dep_key not in _cache:
+                _cache[dep_key] = set()
+            _cache[dep_key].update(_cache["known_users"])
             return {
-                "records": records,
-                "total": page_meta.get("totalElements", 0),
-                "page": page_meta.get("number", 0),
-                "total_pages": page_meta.get("totalPages", 0),
-                "data_sources": data_sources,
-                "event_names": event_names,
-                "source_users": source_users,
-                "sensors": sensors,
-                "dest_ports": dest_ports,
-                "source_countries": source_countries,
-                "dest_countries": dest_countries,
+                "records": sample_records,
+                "total": total_elements,
+                "data_sources": _sorted_counts(counters["data_source"], "Data Source", 10),
+                "event_names": _sorted_counts(counters["event_name"], "Event Name", 10),
+                "source_users": _sorted_counts(counters["source_user"], "Source User", 10),
+                "sensors": _sorted_counts(counters["sensor"], "Sensor", 10),
+                "dest_ports": _sorted_counts(counters["dest_port"], "Destination Port", 10),
+                "source_countries": _sorted_counts(counters["source_country"], "Source Country", 10),
+                "dest_countries": _sorted_counts(counters["dest_country"], "Destination Country", 10),
             }
         except Exception as e:
             raise HTTPException(500, f"Event fetch failed: {e}")
