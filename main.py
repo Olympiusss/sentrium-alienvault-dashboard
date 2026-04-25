@@ -1,1082 +1,917 @@
-"""
-Sentrium Integrated SOC Dashboard — Async Data Fetcher
-High-performance async engine for SentinelOne + AlienVault APIs.
-Uses httpx with connection pooling for maximum throughput.
-"""
-
-from __future__ import annotations
-import asyncio
-import logging
+import os
+import io
 import time
-from datetime import datetime, timedelta, timezone
-from collections import Counter
-from typing import Optional
-
+import datetime
+import asyncio
+from datetime import timezone as tz
+from urllib.parse import urljoin, urlparse
 import httpx
-
-from config import settings
-from models import (
-    DashboardState, ClientSummary, PlatformStatus,
-    AlertItem, TimePoint, ThreatClassification,
-)
-
-logger = logging.getLogger("soc_dashboard.fetcher")
-
-# ════════════════════════════════════════════════════════════════
-#  SentinelOne Async Fetcher
-# ════════════════════════════════════════════════════════════════
-
-class S1Fetcher:
-    """Async SentinelOne API v2.1 client."""
-
-    def __init__(self):
-        self.base_url = settings.S1_BASE_URL.rstrip("/")
-        self._client: Optional[httpx.AsyncClient] = None
-
-    def _make_client(self) -> httpx.AsyncClient:
-        """Always create a fresh client with up-to-date credentials."""
-        return httpx.AsyncClient(
-            headers={
-                "Authorization": f"ApiToken {settings.S1_API_TOKEN}",
-                "Content-Type": "application/json",
-            },
-            timeout=httpx.Timeout(45.0, connect=15.0),
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=5),
-        )
-
-    async def _get_client(self) -> httpx.AsyncClient:
-        """Return a healthy client, recreating if needed."""
-        if self._client is None or self._client.is_closed:
-            self._client = self._make_client()
-        return self._client
-
-    async def _reset_client(self):
-        """Force-close and recreate the client."""
-        if self._client and not self._client.is_closed:
-            try:
-                await self._client.aclose()
-            except Exception:
-                pass
-        self._client = self._make_client()
-        return self._client
-
-    async def close(self):
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-
-    async def _paginate(self, endpoint: str, params: dict = None, max_items: int = 5000) -> list[dict]:
-        """Fetch all pages from a cursor-paginated endpoint."""
-        client = await self._get_client()
-        if params is None:
-            params = {}
-        params = {**params, "limit": 200}
-        all_items = []
-        cursor = None
-
-        while True:
-            if cursor:
-                params["cursor"] = cursor
-
-            try:
-                resp = await client.get(f"{self.base_url}/{endpoint}", params=params)
-                if resp.status_code == 401:
-                    logger.error(f"S1 Auth failed on {endpoint} — token may be expired")
-                    break
-                if resp.status_code != 200:
-                    logger.warning(f"S1 {endpoint} returned {resp.status_code}")
-                    break
-
-                body = resp.json()
-                data = body.get("data", body)
-                if isinstance(data, dict) and "sites" in data:
-                    data = data["sites"]
-                if isinstance(data, list):
-                    all_items.extend(data)
-
-                if len(all_items) >= max_items:
-                    all_items = all_items[:max_items]
-                    break
-
-                pagination = body.get("pagination", {}) or {}
-                cursor = pagination.get("nextCursor")
-                if not cursor:
-                    break
-
-                await asyncio.sleep(0.02)
-
-            except httpx.RequestError as e:
-                logger.warning(f"S1 network error on {endpoint}: {e} — retrying with fresh client")
-                client = await self._reset_client()
-                try:
-                    resp = await client.get(f"{self.base_url}/{endpoint}", params=params)
-                    if resp.status_code == 200:
-                        body = resp.json()
-                        data = body.get("data", body)
-                        if isinstance(data, dict) and "sites" in data:
-                            data = data["sites"]
-                        if isinstance(data, list):
-                            all_items.extend(data)
-                        pagination = body.get("pagination", {}) or {}
-                        cursor = pagination.get("nextCursor")
-                        if not cursor:
-                            break
-                    else:
-                        logger.error(f"S1 retry failed on {endpoint}: {resp.status_code}")
-                        break
-                except Exception as retry_e:
-                    logger.error(f"S1 retry error on {endpoint}: {retry_e}")
-                    break
-
-        return all_items
-
-    async def discover_sites(self) -> list[dict]:
-        """Auto-discover all sites (clients) from SentinelOne."""
-        if not settings.s1_configured():
-            return []
+import pandas as pd
+import pyotp
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
+from pydantic import BaseModel
+from dotenv import load_dotenv
+load_dotenv()
+# ── CONFIG ───────────────────────────────────────────────────────────────
+ALIENVAULT_URL = os.getenv("ALIENVAULT_URL", "").strip()
+CLIENT_ID = os.getenv("ALIENVAULT_CLIENT_ID", "").strip()
+CLIENT_SECRET = os.getenv("ALIENVAULT_CLIENT_SECRET", "").strip()
+TOTP_SECRET = os.getenv("TOTP_SECRET", "47SNEP3E7NZX2W6J").strip()
+# Startup diagnostics
+print(f"[STARTUP] ALIENVAULT_URL: {ALIENVAULT_URL or '(NOT SET!)'}")
+print(f"[STARTUP] CLIENT_ID: {CLIENT_ID[:4]}{'*' * (len(CLIENT_ID)-4) if len(CLIENT_ID) > 4 else '(NOT SET!)'}")
+print(f"[STARTUP] CLIENT_SECRET: {'SET (' + str(len(CLIENT_SECRET)) + ' chars)' if CLIENT_SECRET else '(NOT SET!)'}")
+print(f"[STARTUP] TOTP_SECRET: {'SET' if TOTP_SECRET else '(NOT SET!)'}")
+# ── In‑memory cache ─────────────────────────────────────────────────────
+_cache = {
+    "token": None,
+    "token_expiry": 0,
+    "base_api_path": None,
+    "deployments": [],
+    "known_users": set(),  # Autocomplete cache for user activity search
+}
+app = FastAPI(title="Sentrium AlienVault Dashboard")
+# Serve static files (HTML/CSS/JS frontend)
+app.mount("/static", StaticFiles(directory="static"), name="static")
+# ── Pydantic Models ──────────────────────────────────────────────────────
+class TOTPRequest(BaseModel):
+    code: str
+class AlarmRequest(BaseModel):
+    start_ms: int
+    end_ms: int
+    statuses: list[str] = ["open", "in_review"]
+    suppressed: str = "Not Suppressed"
+    deployment_index: int = -1  # -1 = All
+class EventRequest(BaseModel):
+    start_ms: int
+    end_ms: int
+    time_field: str = "timestamp_occured"
+    suppressed: str = "Not Suppressed"
+    deployment_index: int = -1
+    page: int = 0
+class UserActivityRequest(BaseModel):
+    username: str
+    start_ms: int
+    end_ms: int
+    granularity: str = "daily"  # minutes, hourly, daily, monthly, quarterly
+    deployment_index: int = -1  # -1 = All, else specific client
+# ── Helper: resolve deployment URL ──────────────────────────────────────
+def _resolve_deployment_url(dep: dict) -> str | None:
+    for key in ("url", "fqdn", "hostname", "base_url"):
+        val = dep.get(key, "")
+        if val:
+            if not val.startswith("http"):
+                val = f"https://{val}"
+            return val.rstrip("/")
+    self_link = dep.get("_links", {}).get("self", {}).get("href", "")
+    if self_link and "alienvault.cloud" in self_link:
+        parsed = urlparse(self_link)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    dep_id = dep.get("id", "")
+    if dep_id and "://" in dep_id:
+        hostname = dep_id.split("://", 1)[1].split("/")[0]
+        return f"https://{hostname}"
+    name = dep.get("name", "")
+    if name and ".alienvault.cloud" in name:
+        if not name.startswith("http"):
+            name = f"https://{name}"
+        return name.rstrip("/")
+    return None
+# ── Auth helpers (async) ─────────────────────────────────────────────────
+async def _get_token(client: httpx.AsyncClient) -> tuple[str | None, str | None, str | None]:
+    """Get OAuth2 token, trying multiple endpoints."""
+    endpoints = [
+        "/api/1.1/oauth/token",
+        "/api/1.0/oauth/token",
+        "/api/2.0/oauth/token",
+        "/oauth/token",
+        "/oauth2/token",
+    ]
+    base = ALIENVAULT_URL.rstrip("/")
+    for ep in endpoints:
+        url = base + ep
         try:
-            sites = await self._paginate("sites")
-            logger.info(f"S1: Discovered {len(sites)} sites")
-            return sites
+            print(f"[AUTH] Trying: {url}")
+            r = await client.post(url, auth=(CLIENT_ID, CLIENT_SECRET),
+                                  data={"grant_type": "client_credentials"}, timeout=10)
+            print(f"[AUTH] {ep} -> {r.status_code}")
+            if r.status_code == 200:
+                token_data = r.json()
+                access_token = token_data.get("access_token")
+                print(f"[AUTH] Token obtained: {'YES' if access_token else 'NO (empty!)'} from {ep}")
+                print(f"[AUTH] Token keys: {list(token_data.keys())}")
+                path = "/api/1.1" if "1.1" in ep else ("/api/2.0" if "2.0" in ep else "/api/1.1")
+                return access_token, path, None
         except Exception as e:
-            logger.error(f"S1 site discovery failed: {e}")
-            return []
-
-    async def fetch_agents(self, site_id: str) -> list[dict]:
-        """Fetch all agents/endpoints for a site."""
-        return await self._paginate("agents", {"siteIds": site_id, "limit": 1000})
-
-    async def fetch_threats(self, site_id: str, days_back: int = 30) -> list[dict]:
-        """Fetch threats for a site within the last N days."""
-        now = datetime.now(timezone.utc)
-        start = (now - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        end = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        return await self._paginate("threats", {
-            "siteIds": site_id,
-            "createdAt__gte": start,
-            "createdAt__lte": end,
-            "sortBy": "createdAt",
-            "sortOrder": "desc",
-        })
-
-    async def fetch_alerts(self, site_id: str, days_back: int = 7) -> list[dict]:
-        """Fetch cloud detection alerts for a site."""
-        now = datetime.now(timezone.utc)
-        start = (now - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        end = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        return await self._paginate("cloud-detection/alerts", {
-            "siteIds": site_id,
-            "createdAt__gte": start,
-            "createdAt__lte": end,
-            "sortBy": "createdAt",
-            "sortOrder": "desc",
-        }, max_items=200)
-
-
-# ════════════════════════════════════════════════════════════════
-#  AlienVault Async Fetcher
-# ════════════════════════════════════════════════════════════════
-
-class AVFetcher:
-    """Async AlienVault USM Anywhere API client (deployments-based)."""
-
-    def __init__(self):
-        self.subdomain = settings.AV_SUBDOMAIN
-        self.base_url = f"https://{self.subdomain}"
-        self._token: Optional[str] = None
-        self._token_expiry: float = 0
-        self._dep_tokens: dict = {}      # dep_url -> {token, expiry}
-        self._deployments: list = []     # cached deployment list
-        self._client: Optional[httpx.AsyncClient] = None
-
-    async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                verify=False,
-                timeout=httpx.Timeout(60.0, connect=15.0),
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=5),
-            )
-        return self._client
-
-    async def close(self):
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-
-    async def _get_token(self) -> Optional[str]:
-        """Get or refresh the central OAuth2 token, trying multiple endpoints."""
-        if self._token and time.time() < self._token_expiry:
-            return self._token
-
-        client = await self._get_client()
-        base = self.base_url.rstrip("/")
-        for ep in ("/api/1.1/oauth/token", "/api/2.0/oauth/token", "/api/1.0/oauth/token"):
-            try:
-                resp = await client.post(
-                    base + ep,
-                    data={"grant_type": "client_credentials"},
-                    auth=(settings.AV_CLIENT_ID, settings.AV_CLIENT_SECRET),
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    self._token = data.get("access_token")
-                    self._token_expiry = time.time() + int(data.get("expires_in", 3600)) - 60
-                    logger.info(f"AV: Token acquired via {ep}")
-                    return self._token
-                logger.warning(f"AV auth {ep} → HTTP {resp.status_code}")
-            except Exception as e:
-                logger.warning(f"AV auth {ep} → {e}")
-        logger.error("AV: All auth endpoints failed")
-        return None
-
-    def _resolve_deployment_url(self, dep: dict) -> Optional[str]:
-        """Extract a usable base URL from a deployment object."""
-        for key in ("url", "fqdn", "hostname", "base_url"):
-            val = dep.get(key, "")
-            if val:
-                return (f"https://{val}" if not val.startswith("http") else val).rstrip("/")
-        self_link = dep.get("_links", {}).get("self", {}).get("href", "")
-        if self_link and "alienvault.cloud" in self_link:
-            from urllib.parse import urlparse as _up
-            p = _up(self_link)
-            if p.scheme and p.netloc:
-                return f"{p.scheme}://{p.netloc}"
-        dep_id = dep.get("id", "")
-        if dep_id and "://" in dep_id:
-            return f"https://{dep_id.split('://')[1].split('/')[0]}"
-        name = dep.get("name", "")
-        if name and ".alienvault.cloud" in name:
-            return (f"https://{name}" if not name.startswith("http") else name).rstrip("/")
-        return None
-
-    async def _get_deployment_token(self, dep_url: str) -> Optional[str]:
-        """Authenticate against a specific deployment and cache the token."""
-        cached = self._dep_tokens.get(dep_url)
-        if cached and time.time() < cached["expiry"]:
-            return cached["token"]
-        client = await self._get_client()
-        for ep in ("/api/2.0/oauth/token", "/api/1.1/oauth/token"):
-            try:
-                resp = await client.post(
-                    dep_url.rstrip("/") + ep,
-                    data={"grant_type": "client_credentials"},
-                    auth=(settings.AV_CLIENT_ID, settings.AV_CLIENT_SECRET),
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    token = data.get("access_token")
-                    self._dep_tokens[dep_url] = {
-                        "token": token,
-                        "expiry": time.time() + int(data.get("expires_in", 3600)) - 300,
-                    }
-                    return token
-            except Exception:
-                continue
-        return None
-
-    async def fetch_deployments(self) -> list[dict]:
-        """Fetch all client deployments from AlienVault USM Central."""
-        if not settings.av_configured():
-            return []
-        if self._deployments:
-            return self._deployments
-        token = await self._get_token()
-        if not token:
-            return []
-        client = await self._get_client()
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        for path in ("/api/1.1/deployments", "/api/2.0/deployments"):
-            try:
-                resp = await client.get(self.base_url.rstrip("/") + path, headers=headers, timeout=30)
-                logger.info(f"AV deployments {path} → HTTP {resp.status_code}")
-                if resp.status_code == 200:
-                    data = resp.json()
-                    deps = (
-                        data.get("_embedded", {}).get("deployments")
-                        or data.get("deployments")
-                        or (data if isinstance(data, list) else [])
-                    )
-                    for d in deps:
-                        d["_resolved_url"] = self._resolve_deployment_url(d)
-                    valid = [d for d in deps if d.get("_resolved_url")]
-                    logger.info(f"AV: Found {len(valid)} deployments with usable URLs")
-                    self._deployments = valid
-                    return valid
-            except Exception as e:
-                logger.warning(f"AV deployments {path} → {e}")
-        logger.warning("AV: No deployments found — will use central URL as fallback")
-        return []
-
-    async def _fetch_alarms_one(self, dep_url: str, dep_name: str, central_token: str, days_back: int) -> list[dict]:
-        """Fetch all alarm pages from one deployment, tagging each with _deployment_name."""
-        client = await self._get_client()
-        token = (await self._get_deployment_token(dep_url)) or central_token
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        now = datetime.now(timezone.utc)
-        start_ms = int((now - timedelta(days=days_back + 30)).timestamp() * 1000)
-        end_ms   = int(now.timestamp() * 1000)
-        url = dep_url.rstrip("/") + "/api/2.0/alarms"
-        params = {"timestamp_occured_gte": start_ms, "timestamp_occured_lte": end_ms,
-                  "sort": "timestamp_occured,desc", "size": 500, "page": 0}
-        all_alarms: list[dict] = []
-        try:
-            resp = await client.get(url, headers=headers, params=params, timeout=30)
-            if resp.status_code != 200:
-                logger.warning(f"AV alarms {dep_name} → HTTP {resp.status_code}")
-                return []
-            body = resp.json()
-            total_pages = body.get("page", {}).get("totalPages", 1)
-            batch = body.get("_embedded", {}).get("alarms", [])
-            for a in batch:
-                a["_deployment_name"] = dep_name
-            all_alarms.extend(batch)
-            if total_pages > 1:
-                async def _page(pg: int) -> list[dict]:
-                    try:
-                        r = await client.get(url, headers=headers,
-                                             params={**params, "page": pg}, timeout=30)
-                        if r.status_code == 200:
-                            items = r.json().get("_embedded", {}).get("alarms", [])
-                            for a in items:
-                                a["_deployment_name"] = dep_name
-                            return items
-                    except Exception:
-                        pass
-                    return []
-                pages = await asyncio.gather(
-                    *[_page(p) for p in range(1, min(total_pages, 20))],
-                    return_exceptions=True,
-                )
-                for r in pages:
-                    if isinstance(r, list):
-                        all_alarms.extend(r)
-        except Exception as e:
-            logger.error(f"AV alarm fetch {dep_name}: {e}")
-        logger.info(f"AV: {dep_name} → {len(all_alarms)} alarms")
-        return all_alarms
-
-    async def fetch_alarms_per_deployment(self, days_back: int = 30) -> dict[str, list]:
-        """
-        Fetch alarms from ALL deployments in parallel.
-        Returns {deployment_name: [alarms]} — one entry per client.
-        Falls back to central-only if no deployments are found.
-        """
-        if not settings.av_configured():
-            return {}
-        central_token = await self._get_token()
-        if not central_token:
-            return {}
-        deployments = await self.fetch_deployments()
-        if not deployments:
-            logger.info("AV: No deployments — fetching from central URL as single client")
-            name = _fallback_av_client_name()
-            alarms = await self._fetch_alarms_one(self.base_url, name, central_token, days_back)
-            return {name: alarms} if alarms else {}
-        results = await asyncio.gather(
-            *[self._fetch_alarms_one(d["_resolved_url"], d.get("name", "Unknown"),
-                                     central_token, days_back)
-              for d in deployments],
-            return_exceptions=True,
-        )
-        out: dict[str, list] = {}
-        for dep, res in zip(deployments, results):
-            name = dep.get("name", "Unknown")
-            if isinstance(res, list) and res:
-                out[name] = res
-            elif isinstance(res, Exception):
-                logger.error(f"AV {name}: {res}")
-        logger.info(f"AV: Deployments with alarms: {list(out.keys())}")
-        return out
-
-    async def fetch_alarms(self, days_back: int = 30) -> list[dict]:
-        """Flat alarm list (used by debug endpoint)."""
-        all_alarms: list[dict] = []
-        for alarms in (await self.fetch_alarms_per_deployment(days_back)).values():
-            all_alarms.extend(alarms)
-        return all_alarms
-
-    async def fetch_events(self, days_back: int = 1) -> list[dict]:
-        """Fetch events from central URL (summary use only)."""
-        if not settings.av_configured():
-            return []
-        token = await self._get_token()
-        if not token:
-            return []
-        client = await self._get_client()
-        now = datetime.now(timezone.utc)
-        start_ms = int((now - timedelta(days=days_back)).timestamp() * 1000)
-        end_ms   = int(now.timestamp() * 1000)
-        try:
-            resp = await client.get(
-                self.base_url.rstrip("/") + "/api/2.0/events",
-                headers={"Authorization": f"Bearer {token}"},
-                params={"timestamp_received_gte": start_ms, "timestamp_received_lte": end_ms,
-                        "sort": "timestamp_received,desc", "size": 500, "page": 0},
-            )
-            if resp.status_code == 200:
-                return resp.json().get("_embedded", {}).get("eventResources", [])
-        except Exception as e:
-            logger.warning(f"AV events: {e}")
-        return []
-
-    async def fetch_sensors(self) -> list[dict]:
-        """Legacy — returns deployments as sensor objects for compatibility."""
-        return await self.fetch_deployments()
-
-
-
-# ════════════════════════════════════════════════════════════════
-#  Dashboard Aggregator
-# ════════════════════════════════════════════════════════════════
-
-class DashboardAggregator:
-    """
-    Combines data from both platforms into a unified dashboard state.
-    Runs as a background task, caching results in memory.
-    """
-
-    def __init__(self):
-        self.s1 = S1Fetcher()
-        self.av = AVFetcher()
-        self._cache: Optional[DashboardState] = None
-        self._lock = asyncio.Lock()
-        self._running = False
-
-    @property
-    def cached_state(self) -> Optional[DashboardState]:
-        return self._cache
-
-    async def close(self):
-        await self.s1.close()
-        await self.av.close()
-
-    async def fetch_all(self) -> DashboardState:
-        """
-        Unified multi-client fetch:
-        1. Discover ALL S1 sites + ALL AV sensors in parallel
-        2. Fetch per-site S1 data + all AV alarms/events in parallel
-        3. Group AV alarms/events by sensor UUID → client name
-        4. Fuzzy-merge AV clients into S1 clients (or create AV-only cards)
-        5. Build global KPIs
-        """
-        async with self._lock:
-            t0 = time.time()
-            logger.info("Starting data fetch cycle...")
-
-            # ── Phase 1: Parallel discovery ──────────────────────────────
-            s1_sites, av_sensors = await asyncio.gather(
-                self.s1.discover_sites(),
-                self.av.fetch_sensors(),
-                return_exceptions=True,
-            )
-            if isinstance(s1_sites, Exception):
-                logger.error(f"S1 discovery error: {s1_sites}")
-                s1_sites = []
-            if isinstance(av_sensors, Exception):
-                logger.warning(f"AV sensor discovery error: {av_sensors}")
-                av_sensors = []
-
-            logger.info(f"Discovery: {len(s1_sites)} S1 sites, {len(av_sensors)} AV sensors")
-
-            # ── Phase 2: Parallel data fetch ───────────────────────────────
-            valid_s1_sites = [s for s in s1_sites if s.get("id")]
-            s1_build_tasks = [
-                self._build_s1_client(str(s["id"]), s.get("name", "Unknown"))
-                for s in valid_s1_sites
-            ]
-            all_results = await asyncio.gather(
-                *s1_build_tasks,
-                self.av.fetch_alarms_per_deployment(days_back=30),
-                self.av.fetch_events(days_back=1),
-                return_exceptions=True,
-            )
-
-            n_s1 = len(s1_build_tasks)
-            s1_results       = all_results[:n_s1]
-            av_per_dep_raw   = all_results[n_s1]   if not isinstance(all_results[n_s1],   Exception) else {}
-            av_events_raw    = all_results[n_s1+1] if not isinstance(all_results[n_s1+1], Exception) else []
-
-            if isinstance(av_per_dep_raw, Exception):
-                logger.error(f"AV per-deployment fetch error: {av_per_dep_raw}"); av_per_dep_raw = {}
-            if isinstance(av_events_raw, Exception):
-                logger.error(f"AV events error: {av_events_raw}"); av_events_raw = []
-
-            # ── Phase 3: Build S1 client index ───────────────────────────
-            clients: dict[str, ClientSummary] = {}
-            for result, site in zip(s1_results, valid_s1_sites):
-                if isinstance(result, ClientSummary):
-                    key = _normalize_name(result.name)
-                    clients[key] = result
-                else:
-                    logger.error(f"S1 build error for '{site.get('name')}': {result}")
-
-            # ── Phase 4: Merge AV deployments into S1 clients (or create AV-only) ──
-            # av_per_dep_raw = {dep_name: [alarms], ...} — each key IS the client name
-            total_av_alarms = sum(len(v) for v in av_per_dep_raw.values())
-            logger.info(f"AV: {len(av_per_dep_raw)} deployments, {total_av_alarms} total alarms")
-            logger.info(f"AV: deployment names: {list(av_per_dep_raw.keys())}")
-
-            for dep_name, alarms in av_per_dep_raw.items():
-                norm_dep = _normalize_name(dep_name)
-                s1_match = _find_best_match(norm_dep, list(clients.keys()), raw_av_name=dep_name)
-
-                if s1_match:
-                    _merge_av_data(clients[s1_match], alarms, [])
-                    logger.info(f"AV: '{dep_name}' merged → S1 '{clients[s1_match].name}'")
-                else:
-                    clean_name = dep_name.replace("-", " ").title()
-                    av_only = self._build_av_summary(alarms, [], clean_name)
-                    clients[norm_dep] = av_only
-                    logger.info(f"AV: '{dep_name}' → standalone AV-only card")
-
-
-            client_list = list(clients.values())
-
-            # ── Phase 7: Global KPIs ──────────────────────────────────────
-            global_endpoints = sum(c.total_endpoints for c in client_list)
-            global_threats   = sum(c.total_threats   for c in client_list)
-            global_alerts    = sum(c.total_alerts    for c in client_list)
-            global_events    = sum(c.events_processed for c in client_list)
-            global_blocked   = sum(c.blocked_attempts for c in client_list)
-            global_dfir      = sum(c.dfir_cases       for c in client_list)
-
-            all_class_counts: Counter = Counter()
-            for c in client_list:
-                for tc in c.threat_classifications:
-                    all_class_counts[tc.name] += tc.count
-
-            classification_colors = {
-                "Malware":    "#3B82F6", "Ransomware":  "#EF4444",
-                "Trojan":     "#F97316", "PUP":         "#22C55E",
-                "Cryptominer":"#8B5CF6", "Infostealer": "#EC4899",
-                "Packed":     "#F59E0B", "General":     "#6B7280",
-                "Malicious":  "#EF4444", "Suspicious":  "#F59E0B",
-            }
-            global_classifications = [
-                ThreatClassification(
-                    name=name, count=count,
-                    color=classification_colors.get(name, "#6B7280"),
-                )
-                for name, count in all_class_counts.most_common(10)
-            ]
-
-            all_alerts: list[AlertItem] = []
-            for c in client_list:
-                all_alerts.extend(c.recent_alerts)
-            all_alerts = sorted(all_alerts, key=lambda a: a.time, reverse=True)[:20]
-
-            global_timeline = self._build_global_timeline(client_list)
-
-            status = "operational"
-            if not settings.s1_configured() and not settings.av_configured():
-                status = "unconfigured"
-            elif not s1_sites and not av_alarms_raw:
-                status = "degraded"
-
-            state = DashboardState(
-                last_updated=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                refresh_interval=settings.REFRESH_INTERVAL,
-                total_clients=len(client_list),
-                system_status=status,
-                global_endpoints=global_endpoints,
-                global_threats=global_threats,
-                global_alerts=global_alerts,
-                global_events=global_events,
-                global_blocked=global_blocked,
-                global_dfir_cases=global_dfir,
-                sectors_affected=len(client_list),
-                clients=client_list,
-                global_classifications=global_classifications,
-                global_alerts_list=all_alerts,
-                global_timeline=global_timeline,
-            )
-
-            self._cache = state
-            elapsed = time.time() - t0
-            logger.info(f"Fetch cycle complete: {len(client_list)} clients, {elapsed:.2f}s")
-            return state
-
-    async def _build_s1_client(self, site_id: str, site_name: str) -> ClientSummary:
-        """Build client summary from SentinelOne data — 24h threat window."""
-        agents, threats_24h = await asyncio.gather(
-            self.s1.fetch_agents(site_id),
-            self.s1.fetch_threats(site_id, days_back=1),   # 24 hours only
-            return_exceptions=True,
-        )
-
-        if isinstance(agents, Exception):
-            logger.warning(f"S1 agents error for {site_name}: {agents}")
-            agents = []
-        if isinstance(threats_24h, Exception):
-            logger.warning(f"S1 threats error for {site_name}: {threats_24h}")
-            threats_24h = []
-
-        logger.info(f"S1 [{site_name}]: {len(agents)} endpoints, {len(threats_24h)} threats (24h)")
-
-        # ── Threat classifications from 24h threats ──
-        class_counter = Counter()
-        for t in threats_24h:
-            ti = t.get("threatInfo", {})
-            confidence = ti.get("confidenceLevel", "").title()   # Malicious / Suspicious
-            if confidence:
-                class_counter[confidence] += 1
-
-        classification_colors = {
-            "Malicious":  "#EF4444",
-            "Suspicious": "#F59E0B",
-            "Malware":    "#3B82F6",
-            "Ransomware": "#EF4444",
-            "Trojan":     "#F97316",
-            "PUP":        "#22C55E",
-            "Cryptominer":"#8B5CF6",
-            "General":    "#6B7280",
-        }
-
-        classifications = [
-            ThreatClassification(
-                name=name,
-                count=count,
-                color=classification_colors.get(name, "#6B7280"),
-            )
-            for name, count in class_counter.most_common(10)
-        ]
-
-        # ── Map analyst verdict to human-readable label ──
-        VERDICT_MAP = {
-            "true_positive":  "True Positive",
-            "false_positive": "False Positive",
-            "suspicious":     "Suspicious",
-            "undefined":      "Undefined",
-            "":               "Pending",
-        }
-
-        # ── Map incident status to human-readable label ──
-        STATUS_MAP = {
-            "unresolved": "Unresolved",
-            "in_progress": "In Progress",
-            "resolved":    "Resolved",
-            "":            "Unknown",
-        }
-
-        # ── Build alerts table from 24h threats ──
-        recent_alerts: list[AlertItem] = []
-        for t in threats_24h:
-            ti  = t.get("threatInfo", {})
-            ari = t.get("agentRealtimeInfo", {})
-
-            threat_name = (
-                ti.get("threatName")
-                or ti.get("filePath", "").split("\\")[-1].split("/")[-1]
-                or "Unknown Threat"
-            )
-
-            # Use S1's native description fields (already human-readable)
-            confidence_raw   = (ti.get("confidenceLevel", "") or "").lower()
-            confidence_label = confidence_raw.title() if confidence_raw else "Unknown"
-            severity         = "critical" if confidence_raw == "malicious" else "medium"
-
-            verdict_label    = ti.get("analystVerdictDescription", "") or "Pending"
-            status_label     = ti.get("incidentStatusDescription", "") or "Unknown"
-
-            created  = ti.get("createdAt", "")
-            endpoint = ari.get("agentComputerName", "")
-
-            # Detecting engine
-            engines = ti.get("engines", [])
-            engine  = engines[0] if engines else ""
-
-            recent_alerts.append(AlertItem(
-                id=f"S1-{str(t.get('id', ''))[:6]}",
-                alert_type=threat_name,
-                source=endpoint,
-                severity=severity,
-                confidence=confidence_label,
-                analyst_verdict=verdict_label,
-                status=status_label,
-                time=_format_relative_time(created),
-                reported_at=_format_exact_time(created),
-                platform="SentinelOne",
-            ))
-
-        # ── KPIs ──
-        blocked = 0
-        for t in threats_24h:
-            m = str(t.get("threatInfo", {}).get("mitigationStatusDescription", "")).lower()
-            if "mitigated" in m and "not" not in m:
-                blocked += 1
-        dfir = sum(
-            1 for t in threats_24h
-            if t.get("threatInfo", {}).get("incidentStatus", "") in ("unresolved", "in_progress")
-        )
-
-        timeline = _build_hourly_timeline(threats_24h)
-
-        return ClientSummary(
-            name=site_name,
-            platforms=["SentinelOne"],
-            s1_site_id=site_id,
-            total_endpoints=len(agents),
-            total_threats=len(threats_24h),
-            total_alerts=len(threats_24h),   # 24h threat count as alerts
-            events_processed=len(agents) * 1000 + len(threats_24h) * 50,
-            blocked_attempts=blocked,
-            dfir_cases=dfir,
-            threat_classifications=classifications,
-            recent_alerts=recent_alerts[:50],
-            event_timeline=timeline,
-            platform_data=[
-                PlatformStatus(
-                    platform="SentinelOne",
-                    is_active=True,
-                    total_endpoints=len(agents),
-                    total_threats=len(threats_24h),
-                    total_alerts=len(threats_24h),
-                    events_processed=len(agents) * 1000,
-                    blocked_attempts=blocked,
-                ),
-            ],
-        )
-
-    def _build_av_summary(self, alarms: list[dict], events: list[dict], name: str) -> ClientSummary:
-        """Build client summary from AlienVault data."""
-        # Severity breakdown
-        severity_map = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-        for a in alarms:
-            label = str(a.get("priority_label", "")).lower()
-            if label in severity_map:
-                severity_map[label] += 1
-
-        # Build classifications from rule methods
-        method_counter = Counter()
-        for a in alarms:
-            method = a.get("rule_method", "Unknown")
-            if method:
-                method_counter[method] += 1
-
-        classifications = [
-            ThreatClassification(name=name, count=count, color="#F97316")
-            for name, count in method_counter.most_common(5)
-        ]
-
-        # Recent alerts
-        recent_alerts = []
-        for a in alarms[:10]:
-            sev_label = str(a.get("priority_label", "medium")).lower()
-            if sev_label not in ("critical", "high", "medium", "low"):
-                sev_label = "medium"
-
-            recent_alerts.append(AlertItem(
-                id=f"AV-{str(a.get('uuid', ''))[:6]}",
-                alert_type=a.get("rule_method", "Alarm"),
-                source=a.get("source_name", a.get("sensor", "AlienVault")),
-                severity=sev_label,
-                time=_format_timestamp_ms(a.get("timestamp_received")),
-                status="active" if a.get("status") == "open" else "investigating",
-                platform="AlienVault",
-            ))
-
-        return ClientSummary(
-            name=name,
-            platforms=["AlienVault"],
-            total_endpoints=0,
-            total_threats=severity_map.get("critical", 0) + severity_map.get("high", 0),
-            total_alerts=len(alarms),
-            events_processed=len(events),
-            blocked_attempts=severity_map.get("critical", 0),
-            dfir_cases=0,
-            threat_classifications=classifications,
-            recent_alerts=recent_alerts,
-            event_timeline=[],
-            platform_data=[
-                PlatformStatus(
-                    platform="AlienVault",
-                    is_active=True,
-                    total_endpoints=0,
-                    total_threats=len(alarms),
-                    total_alerts=len(alarms),
-                    events_processed=len(events),
-                    blocked_attempts=severity_map.get("critical", 0),
-                ),
-            ],
-        )
-
-    def _build_global_timeline(self, clients: list[ClientSummary]) -> list[TimePoint]:
-        """Merge all client timelines into a global 24hr timeline."""
-        # Create 24 hourly buckets
-        now = datetime.now(timezone.utc)
-        buckets: dict[str, dict] = {}
-        for i in range(24):
-            t = now - timedelta(hours=23 - i)
-            key = t.strftime("%H:00")
-            buckets[key] = {"value": 0, "blocked": 0}
-
-        for c in clients:
-            for tp in c.event_timeline:
-                if tp.timestamp in buckets:
-                    buckets[tp.timestamp]["value"] += tp.value
-                    buckets[tp.timestamp]["blocked"] += tp.blocked
-
-        return [
-            TimePoint(timestamp=ts, value=d["value"], blocked=d["blocked"])
-            for ts, d in buckets.items()
-        ]
-
-
-# ════════════════════════════════════════════════════════════════
-#  Helpers
-# ════════════════════════════════════════════════════════════════
-
-def _format_relative_time(iso_str: str) -> str:
-    """Convert ISO datetime to relative time string."""
-    if not iso_str:
-        return "Unknown"
-    try:
-        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        now = datetime.now(timezone.utc)
-        delta = now - dt
-
-        if delta.total_seconds() < 60:
-            return "just now"
-        elif delta.total_seconds() < 3600:
-            mins = int(delta.total_seconds() / 60)
-            return f"{mins} min ago"
-        elif delta.total_seconds() < 86400:
-            hours = int(delta.total_seconds() / 3600)
-            return f"{hours}h ago"
-        else:
-            days = int(delta.total_seconds() / 86400)
-            return f"{days}d ago"
-    except Exception:
-        return iso_str[:16] if len(iso_str) > 16 else iso_str
-
-
-def _format_timestamp_ms(ts_ms) -> str:
-    """Convert millisecond timestamp to relative time."""
-    if not ts_ms:
-        return "Unknown"
-    try:
-        dt = datetime.fromtimestamp(int(ts_ms) / 1000, tz=timezone.utc)
-        return _format_relative_time(dt.isoformat())
-    except Exception:
-        return "Unknown"
-
-def _format_exact_time(iso_str: str) -> str:
-    """Format ISO timestamp as 'Apr 13th 2026 • 20:03' matching S1 UI."""
-    if not iso_str:
-        return ""
-    try:
-        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        day = dt.day
-        suffix = "th" if 11 <= day <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
-        month = dt.strftime("%b")
-        return f"{month} {day}{suffix} {dt.year} • {dt.strftime('%H:%M')}"
-    except Exception:
-        return iso_str[:16] if len(iso_str) > 16 else iso_str
-
-def _build_hourly_timeline(threats: list[dict]) -> list[TimePoint]:
-    """Build 24-hour timeline from threat data."""
-    now = datetime.now(timezone.utc)
-    buckets: dict[str, dict] = {}
-    for i in range(24):
-        t = now - timedelta(hours=23 - i)
-        key = t.strftime("%H:00")
-        buckets[key] = {"value": 0, "blocked": 0}
-
-    for t in threats:
-        ti = t.get("threatInfo", {})
-        created = ti.get("createdAt", "")
-        if not created:
+            print(f"[AUTH] {ep} -> Exception: {e}")
             continue
+    return None, None, "Authentication failed on all endpoints."
+async def _get_deployment_token(client: httpx.AsyncClient, dep_url: str) -> str | None:
+    """Authenticate against a specific deployment."""
+    dep_base = dep_url.rstrip("/")
+    for ep in ("/api/2.0/oauth/token", "/api/1.1/oauth/token", "/api/1.0/oauth/token"):
         try:
-            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-            hour_key = dt.strftime("%H:00")
-            if hour_key in buckets:
-                buckets[hour_key]["value"] += 1
-                mitigation = str(ti.get("mitigationStatusDescription", "")).lower()
-                if "mitigated" in mitigation and "not" not in mitigation:
-                    buckets[hour_key]["blocked"] += 1
+            r = await client.post(dep_base + ep,
+                                  auth=(CLIENT_ID, CLIENT_SECRET),
+                                  data={"grant_type": "client_credentials"}, timeout=10)
+            if r.status_code == 200:
+                return r.json().get("access_token")
         except Exception:
             continue
-
-    return [
-        TimePoint(timestamp=ts, value=d["value"], blocked=d["blocked"])
-        for ts, d in buckets.items()
-    ]
-
-
-
-# ════════════════════════════════════════════════════════════════
-#  Multi-client AV helpers
-# ════════════════════════════════════════════════════════════════
-
-import re as _re
-
-_SENSOR_STRIP_SUFFIXES = [
-    " - usm sensor", " - usm", " - alienvault", " - sensor",
-    " usm sensor", " usm", " sensor", " alienvault",
-    "_sensor", "_usm", "-sensor", "-usm",
-    " nfr", "-nfr", "_nfr",
-    " primary", " secondary", " backup", " main",
-    " hq", " head office", " headquarters",
-]
-
-def _sensor_to_client_name(sensor_name: str) -> str:
-    """
-    Derive a clean client name from an AV sensor name.
-    E.g. "Acme Corp - USM Sensor 1"  →  "Acme Corp"
-         "cybervergent-nfr-sensor"    →  "Cybervergent"
-    """
-    name = sensor_name.strip()
-    lower = name.lower()
-    for suffix in sorted(_SENSOR_STRIP_SUFFIXES, key=len, reverse=True):
-        if lower.endswith(suffix):
-            name  = name[: len(name) - len(suffix)].strip(" -_")
-            lower = name.lower()
-            break
-    # Remove trailing numbers / separators
-    name = _re.sub(r"[\s_\-]+\d+$", "", name).strip()
-    # Title-case if all-caps or all-lower
-    if name and (name == name.upper() or name == name.lower()):
-        name = _re.sub(r"[-_]", " ", name).title()
-    return name or sensor_name
-
-
-_NORMALIZE_STOP = {
-    "ltd", "limited", "inc", "plc", "ngo", "llc", "co", "corp",
-    "nfr", "sensor", "usm", "alienvault", "sentinelone",
-    "hq", "head", "office", "site", "primary", "secondary",
-    "the", "and", "of",
-}
-
-def _normalize_name(name: str) -> str:
-    """
-    Normalize a client name for fuzzy matching.
-    Lowercase, remove special chars, drop stopwords.
-    """
-    n = name.lower()
-    n = _re.sub(r"[^a-z0-9\s]", " ", n)
-    tokens = [t for t in n.split() if t and t not in _NORMALIZE_STOP and len(t) > 1]
-    return " ".join(tokens)
-
-
-# Explicit mapping for AlienVault names -> SentinelOne names
-# Use lowercase for both sides of the mapping
-_AV_TO_S1_MAP = {
-    "appzonegroup (qore)": "qore inc technologies",
-    "appzonegroup": "qore inc technologies",
-    "appzone": "qore inc technologies",
-    "qore": "qore inc technologies",
-    "zonenetwork": "zone payment network limited",
-    "etranzact2": "etranzact",
-    "etranzact": "etranzact",
-    "cybervergent": "cybervergent",
-    "esentry-nfr": "cybervergent",
-}
-
-def _find_best_match(norm_target: str, candidates: list, raw_av_name: str = "") -> Optional[str]:
-    """
-    Fuzzy-match norm_target against a list of normalized candidate keys.
-    Priority: Explicit Map -> exact → substring → Jaccard word-overlap (≥ 30 % union).
-    Returns the best matching key or None.
-    """
-    if not candidates:
-        return None
-
-    # 1. Check explicit mapping first
-    raw_lower = raw_av_name.lower().strip()
-    if raw_lower in _AV_TO_S1_MAP:
-        mapped_s1 = _AV_TO_S1_MAP[raw_lower]
-        # Find the normalized candidate that matches our mapped S1 name
-        for key in candidates:
-            if mapped_s1 in key or key in mapped_s1:
-                return key
-
-    if not norm_target:
-        return None
-
-    target_words = set(norm_target.split())
-    best_key, best_score = None, 0.0
-
-    for key in candidates:
-        # 2. Exact
-        if norm_target == key:
-            return key
-        # 3. Substring
-        if norm_target in key or key in norm_target:
-            score = len(norm_target) if norm_target in key else len(key)
-            if score > best_score:
-                best_score, best_key = float(score), key
+    return None
+async def ensure_token(client: httpx.AsyncClient):
+    """Return a valid token, refreshing if expired."""
+    now = time.time()
+    if _cache["token"] and now < _cache["token_expiry"]:
+        return _cache["token"], _cache["base_api_path"]
+    token, path, err = await _get_token(client)
+    if err:
+        raise HTTPException(status_code=401, detail=err)
+    _cache["token"] = token
+    _cache["base_api_path"] = path
+    _cache["token_expiry"] = now + 3500  # ~58 min
+    return token, path
+# ── Fetch deployments (async) ───────────────────────────────────────────
+async def _fetch_deployments(client: httpx.AsyncClient, token: str, base_path: str):
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    paths = list(dict.fromkeys([
+        f"{base_path.rstrip('/')}/deployments",
+        "/api/2.0/deployments",
+        "/api/1.1/deployments",
+    ]))
+    base = ALIENVAULT_URL.rstrip("/")
+    for p in paths:
+        try:
+            full_url = base + p
+            print(f"[DEPLOY] Trying: {full_url}")
+            r = await client.get(full_url, headers=headers, timeout=15)
+            print(f"[DEPLOY] Status: {r.status_code}")
+            if r.status_code == 200:
+                data = r.json()
+                deps = []
+                if "_embedded" in data and "deployments" in data["_embedded"]:
+                    deps = data["_embedded"]["deployments"]
+                elif isinstance(data, list):
+                    deps = data
+                else:
+                    deps = data.get("deployments", [])
+                print(f"[DEPLOY] Parsed {len(deps)} deployments")
+                if deps:
+                    for d in deps:
+                        d["_resolved_url"] = _resolve_deployment_url(d)
+                    return deps
+            else:
+                print(f"[DEPLOY] Failed at {p}: HTTP {r.status_code}")
+        except Exception as e:
+            print(f"[DEPLOY] Exception at {p}: {e}")
             continue
-        # 4. Word overlap (Jaccard)
-        key_words = set(key.split())
-        common = target_words & key_words
-        if not common:
+    print("[DEPLOY] All attempts failed.")
+    return []
+async def _get_deployment_token(client: httpx.AsyncClient, dep_url: str) -> str | None:
+    """Authenticate against a specific deployment and cache the token."""
+    dep_base = dep_url.rstrip("/")
+    cache_key = f"dep_token_{dep_base}"
+    
+    # Check cache first
+    cached = _cache.get(cache_key)
+    if cached and time.time() < cached["expiry"]:
+        return cached["token"]
+    for ep in ("/api/2.0/oauth/token", "/api/1.1/oauth/token", "/api/1.0/oauth/token"):
+        try:
+            r = await client.post(dep_base + ep,
+                                  auth=(CLIENT_ID, CLIENT_SECRET),
+                                  data={"grant_type": "client_credentials"}, timeout=10)
+            if r.status_code == 200:
+                token_data = r.json()
+                token = token_data.get("access_token")
+                expires_in = int(token_data.get("expires_in", 3600))
+                _cache[cache_key] = {"token": token, "expiry": time.time() + expires_in - 300}
+                return token
+        except Exception:
             continue
-        union  = target_words | key_words
-        score  = len(common) / len(union) * 100
-        shorter = min(len(target_words), len(key_words))
-        if shorter and len(common) / shorter >= 0.5:
-            score += 20
-        if score >= 30 and score > best_score:
-            best_score, best_key = score, key
-
-    return best_key
-
-
-def _fallback_av_client_name() -> str:
-    """Derive a human-readable fallback name from AV_SUBDOMAIN."""
-    subdomain = settings.AV_SUBDOMAIN.split(".")[0]   # e.g. 'cybervergent-nfr'
-    parts = [
-        p for p in subdomain.split("-")
-        if p.lower() not in ("nfr", "sensor", "usm", "av", "siem")
-    ]
-    return " ".join(p.title() for p in parts) or "AlienVault"
-
-
-def _merge_av_data(client: ClientSummary, alarms: list, events: list) -> None:
-    """
-    Enrich an existing (S1) ClientSummary with AlienVault alarm/event data.
-    Appends 'AlienVault' to client.platforms and increments all KPIs.
-    """
-    if "AlienVault" not in client.platforms:
-        client.platforms.append("AlienVault")
-
-    sev_map = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    return None
+# ── Fetch alarms from ONE deployment (async) ────────────────────────────
+async def _fetch_alarms_one(client: httpx.AsyncClient, dep_url: str, token: str,
+                            start_ms: int, end_ms: int, dep_name: str) -> list[dict]:
+    """Fetch all alarm pages from a single deployment."""
+    dep_token = await _get_deployment_token(client, dep_url)
+    auth_token = dep_token or token
+    headers = {"Authorization": f"Bearer {auth_token}", "Content-Type": "application/json"}
+    params = {
+        "timestamp_occured_gte": start_ms,
+        "timestamp_occured_lte": end_ms,
+        "sort": "timestamp_occured,desc",
+        "size": 100,
+    }
+    url = dep_url.rstrip("/") + "/api/2.0/alarms"
+    all_alarms: list[dict] = []
+    try:
+        page_url: str | None = url
+        first = True
+        while page_url:
+            r = await client.get(page_url, headers=headers,
+                                 params=params if first else None, timeout=30)
+            first = False
+            if r.status_code == 404:
+                break
+            if r.status_code == 503:
+                await asyncio.sleep(1)
+                r = await client.get(page_url, headers=headers, timeout=30)
+            if r.status_code != 200:
+                break
+            data = r.json()
+            alarms = data.get("_embedded", {}).get("alarms", [])
+            for a in alarms:
+                a["_deployment_name"] = dep_name
+            all_alarms.extend(alarms)
+            next_link = data.get("_links", {}).get("next", {}).get("href")
+            if next_link:
+                page_url = next_link if next_link.startswith("http") else dep_url.rstrip("/") + next_link
+            else:
+                page_url = None
+    except Exception as exc:
+        print(f"[ALARM-FETCH] {dep_name}: ERROR - {exc}")
+    print(f"[ALARM-FETCH] {dep_name}: fetched {len(all_alarms)} alarms (pages exhausted)")
+    return all_alarms
+# ── Alarm processing / filtering ────────────────────────────────────────
+def filter_alarms(alarms: list[dict], statuses: list[str], suppressed: str,
+                  start_ms: int, end_ms: int) -> list[dict]:
+    allowed = set(s.lower().replace(" ", "_") for s in statuses)
+    print(f"[FILTER] Input: {len(alarms)} alarms, statuses={statuses}, suppressed={suppressed}")
+    print(f"[FILTER] Time range ms: {start_ms} to {end_ms}")
+    dropped_status = 0
+    dropped_suppressed = 0
+    dropped_time = 0
+    filtered = []
     for a in alarms:
-        lbl = str(a.get("priority_label", "")).lower()
-        if lbl in sev_map:
-            sev_map[lbl] += 1
-
-    blocked     = sev_map["critical"]
-    high_threats = sev_map["critical"] + sev_map["high"]
-
-    client.total_alerts     += len(alarms)
-    client.total_threats    += high_threats
-    client.events_processed += len(events)
-    client.blocked_attempts += blocked
-
-    for a in alarms[:15]:
-        sev = str(a.get("priority_label", "medium")).lower()
-        if sev not in ("critical", "high", "medium", "low"):
-            sev = "medium"
-        client.recent_alerts.append(AlertItem(
-            id=f"AV-{str(a.get('uuid', ''))[:6]}",
-            alert_type=a.get("rule_method", "Alarm"),
-            source=a.get("source_name", a.get("sensor", "AlienVault")),
-            severity=sev,
-            time=_format_timestamp_ms(a.get("timestamp_received")),
-            status="active" if a.get("status") == "open" else "investigating",
-            platform="AlienVault",
-        ))
-
-    client.platform_data.append(PlatformStatus(
-        platform="AlienVault",
-        is_active=True,
-        total_endpoints=0,
-        total_threats=high_threats,
-        total_alerts=len(alarms),
-        events_processed=len(events),
-        blocked_attempts=blocked,
-    ))
-
-
-# Singleton
-aggregator = DashboardAggregator()
+        status = str(a.get("status", "open")).lower().replace(" ", "_")
+        if status not in allowed:
+            dropped_status += 1
+            continue
+        is_sup = a.get("suppressed", False)
+        if suppressed == "Not Suppressed" and is_sup:
+            dropped_suppressed += 1
+            continue
+        if suppressed == "Suppressed" and not is_sup:
+            dropped_suppressed += 1
+            continue
+        # Filter by timestamp_received — browser sends UTC epoch, alarms are UTC epoch
+        ts_received = a.get("timestamp_received")
+        # Handle ISO string timestamps
+        if isinstance(ts_received, str):
+            try:
+                parsed = datetime.datetime.fromisoformat(ts_received.replace('Z', '+00:00'))
+                ts_received = int(parsed.timestamp() * 1000)
+            except Exception:
+                ts_received = 0
+        if isinstance(ts_received, (int, float)) and ts_received > 0:
+            if ts_received < start_ms or ts_received > end_ms:
+                dropped_time += 1
+                continue
+        # If no valid timestamp_received, include the alarm (don't drop unknowns)
+        filtered.append(a)
+    print(f"[FILTER] Dropped: status={dropped_status}, suppressed={dropped_suppressed}, time={dropped_time}")
+    print(f"[FILTER] Output: {len(filtered)} alarms")
+    return filtered
+def process_alarms(alarms: list[dict]) -> list[dict]:
+    """Convert raw alarms to flat records."""
+    uuid_map: dict[str, str] = {}
+    for a in alarms:
+        if a.get("source_canonical") and a.get("source_name"):
+            uuid_map[str(a["source_canonical"])] = str(a["source_name"])
+    # Diagnostic: dump source fields from first alarm
+    if alarms:
+        sample = alarms[0]
+        print(f"[PROCESS] Sample alarm source fields:")
+        print(f"  alarm_sources = {sample.get('alarm_sources', 'MISSING')}")
+        print(f"  alarm_source_names = {sample.get('alarm_source_names', 'MISSING')}")
+        print(f"  source_name = {sample.get('source_name', 'MISSING')}")
+        print(f"  source_canonical = {sample.get('source_canonical', 'MISSING')}")
+        print(f"  alarm_destination_names = {sample.get('alarm_destination_names', 'MISSING')}")
+    records = []
+    for a in alarms:
+        rule = a.get("rule", {})
+        # Sources — use alarm_source_names (human-readable, matches AV UI)
+        # Do NOT use alarm_sources (UUIDs) + resolution — causes NUIX and other sources to be missed
+        sources = []
+        if a.get("alarm_source_names") and isinstance(a["alarm_source_names"], list):
+            for name in a["alarm_source_names"]:
+                if name:
+                    sources.append(str(name))
+        elif a.get("alarm_sources"):
+            # Fallback: try UUID resolution if alarm_source_names not available
+            for raw in a["alarm_sources"]:
+                raw = str(raw)
+                sources.append(uuid_map.get(raw, raw))
+        elif a.get("source_name"):
+            sources.append(str(a["source_name"]))
+        sources = list(dict.fromkeys(sources))
+        # Destinations — AV UI "Destination" filter does NOT use alarm_destination_names.
+        # It uses internal asset resolution. alarm_destination_names contains stale data
+        # that doesn't match the UI. Leave empty to match AV UI behavior.
+        dests = []
+        # Priority
+        priority = a.get("priority_label", "")
+        if not priority:
+            p = a.get("priority", 0)
+            priority = "High" if p >= 70 else ("Medium" if p >= 30 else "Low")
+        else:
+            priority = str(priority).title()
+        # Timestamp → WAT
+        ts = a.get("timestamp_occured", a.get("timestamp_occurred", a.get("timestamp_received")))
+        time_str = ""
+        if ts and isinstance(ts, (int, float)):
+            utc_dt = datetime.datetime.fromtimestamp(ts / 1000, tz=tz.utc)
+            wat_dt = utc_dt + datetime.timedelta(hours=1)
+            time_str = wat_dt.strftime("%Y-%m-%d %H:%M:%S")
+        records.append({
+            "Alarm Summary": a.get("rule_method", a.get("method", rule.get("method", ""))),
+            "Intent": a.get("rule_intent", a.get("intent", rule.get("intent", "Unknown"))),
+            "Strategy": a.get("rule_strategy", a.get("strategy", rule.get("strategy", "Unknown"))),
+            "Method": a.get("rule_method", a.get("method", rule.get("method", "Unknown"))),
+            "Priority": priority.capitalize() if priority else "Unknown",
+            "Status": a.get("status", "Unknown"),
+            "Sources": ", ".join(sources),
+            "Destinations": ", ".join(dests),
+            "Destination Username": a.get("destination_username", ""),
+            "Labels": ", ".join(a.get("alarm_labels", a.get("labels", []))) if isinstance(a.get("alarm_labels", a.get("labels", [])), list) else "",
+            "Deployment": a.get("_deployment_name", "Unknown"),
+            "Time": time_str,
+            "ID": a.get("uuid", ""),
+        })
+    return records
+# ISO country code to full name mapping
+_COUNTRY_MAP = {
+    "US": "United States", "GB": "United Kingdom", "NG": "Nigeria",
+    "DE": "Germany", "FR": "France", "IE": "Ireland", "ZA": "South Africa",
+    "CA": "Canada", "AU": "Australia", "IN": "India", "JP": "Japan",
+    "BR": "Brazil", "NL": "Netherlands", "SG": "Singapore", "SE": "Sweden",
+    "IT": "Italy", "ES": "Spain", "KR": "South Korea", "MX": "Mexico",
+    "CN": "China", "RU": "Russia", "PL": "Poland", "CH": "Switzerland",
+    "BE": "Belgium", "AT": "Austria", "NO": "Norway", "DK": "Denmark",
+    "FI": "Finland", "PT": "Portugal", "CZ": "Czech Republic", "RO": "Romania",
+    "HU": "Hungary", "IL": "Israel", "TW": "Taiwan", "HK": "Hong Kong",
+    "NZ": "New Zealand", "AR": "Argentina", "CL": "Chile", "CO": "Colombia",
+    "PH": "Philippines", "TH": "Thailand", "MY": "Malaysia", "ID": "Indonesia",
+    "AE": "UAE", "SA": "Saudi Arabia", "EG": "Egypt", "KE": "Kenya",
+    "GH": "Ghana", "PK": "Pakistan", "BD": "Bangladesh", "VN": "Vietnam",
+    "UA": "Ukraine", "TR": "Turkey", "GR": "Greece", "BG": "Bulgaria",
+    "HR": "Croatia", "RS": "Serbia", "SK": "Slovakia", "LT": "Lithuania",
+    "LV": "Latvia", "EE": "Estonia", "SI": "Slovenia", "LU": "Luxembourg",
+}
+def _country_name(code: str) -> str:
+    if not code:
+        return ""
+    return _COUNTRY_MAP.get(code.upper(), code)
+def process_events(events: list[dict]) -> list[dict]:
+    records = []
+    for e in events:
+        ts_created = e.get("timestamp_occured", 0)
+        ts_received = e.get("timestamp_received", 0)
+        tc = ""
+        tr = ""
+        if ts_created:
+            try:
+                tc = datetime.datetime.fromtimestamp(ts_created / 1000, tz=tz.utc).strftime("%b %d, %Y %I:%M %p")
+            except Exception:
+                tc = str(ts_created)
+        if ts_received:
+            try:
+                tr = datetime.datetime.fromtimestamp(ts_received / 1000, tz=tz.utc).strftime("%b %d, %Y %I:%M %p")
+            except Exception:
+                tr = str(ts_received)
+        # Sensor: prefer human-readable name over UUID
+        sensor = str(e.get("sensor_name") or e.get("source_asset_name") or e.get("sensor") or e.get("sensor_uuid") or "Unknown")
+        # Data source: try multiple fields
+        data_source = str(e.get("data_source_name") or e.get("plugin_name") or e.get("plugin") or e.get("data_source") or "")
+        records.append({
+            "Event Name": str(e.get("event_name", "Unknown")),
+            "Sensor": sensor,
+            "Data Source": data_source,
+            "Source User": str(e.get("source_username") or e.get("source_user") or ""),
+            "Destination Port": str(e.get("destination_port") or ""),
+            "Source Country": _country_name(str(e.get("source_country") or "")),
+            "Destination Country": _country_name(str(e.get("destination_country") or "")),
+            "Time Created": tc,
+            "Time Received": tr,
+            "Suppressed": str(e.get("suppressed", False)),
+            "Deployment": e.get("_deployment_name", "Global"),
+        })
+    return records
+# ══════════════════════════════════════════════════════════════════════════
+# API ENDPOINTS
+# ══════════════════════════════════════════════════════════════════════════
+@app.get("/", response_class=HTMLResponse)
+async def root():
+    with open("static/index.html", "r", encoding="utf-8") as f:
+        return HTMLResponse(content=f.read())
+@app.post("/api/verify-totp")
+async def verify_totp(req: TOTPRequest):
+    totp = pyotp.TOTP(TOTP_SECRET)
+    if totp.verify(req.code, valid_window=1):
+        return {"ok": True}
+    raise HTTPException(status_code=403, detail="Invalid code.")
+@app.get("/api/auth")
+async def authenticate():
+    """Authenticate & fetch deployments in one call."""
+    async with httpx.AsyncClient(verify=False, timeout=120) as client:
+        token, path = await ensure_token(client)
+        deps = await _fetch_deployments(client, token, path)
+        _cache["deployments"] = deps
+        return {
+            "ok": True,
+            "deployments": [
+                {"name": d.get("name", "Unknown"),
+                 "url": d.get("_resolved_url", ""),
+                 "has_url": bool(d.get("_resolved_url"))}
+                for d in deps
+            ],
+        }
+@app.post("/api/alarms")
+async def get_alarms(req: AlarmRequest):
+    """Fetch alarms from ALL deployments IN PARALLEL."""
+    async with httpx.AsyncClient(verify=False, timeout=60) as client:
+        token, _ = await ensure_token(client)
+        deps = _cache.get("deployments", [])
+        if not deps:
+            raise HTTPException(400, "No deployments. Call /api/auth first.")
+        # Widen time range: 30-day pre-buffer + 1-day post-buffer + 1h TZ
+        # AV UI filters by "Time Received" but API only queries "timestamp_occured".
+        # Alarms (e.g. NUIX) can be RECEIVED weeks after they OCCURRED.
+        # 30-day pre-buffer ensures we capture late-arriving alarms; post-filter narrows back.
+        tz_offset_ms = 3600_000  # 1 hour in ms
+        pre_buffer_ms = 30 * 86400_000  # 30 days
+        post_buffer_ms = 1 * 86400_000
+        adj_start = req.start_ms - pre_buffer_ms - tz_offset_ms
+        adj_end = req.end_ms + post_buffer_ms - tz_offset_ms + 59_000
+        targets = []
+        if req.deployment_index == -1:
+            targets = [(d, d.get("name", "Unknown")) for d in deps if d.get("_resolved_url")]
+        else:
+            d = deps[req.deployment_index]
+            if d.get("_resolved_url"):
+                targets = [(d, d.get("name", "Unknown"))]
+        if not targets:
+            return {"records": [], "summary": [], "total": 0}
+        # PARALLEL fetch across all deployments
+        tasks = [
+            _fetch_alarms_one(client, dep["_resolved_url"], token, adj_start, adj_end, name)
+            for dep, name in targets
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        all_alarms: list[dict] = []
+        for r in results:
+            if isinstance(r, list):
+                all_alarms.extend(r)
+        # Filter
+        filtered = filter_alarms(all_alarms, req.statuses, req.suppressed,
+                                 req.start_ms, req.end_ms)
+        # Process
+        records = process_alarms(filtered)
+        # Summary by deployment
+        summary: list[dict] = []
+        priority_counts: list[dict] = []
+        intent_counts: list[dict] = []
+        strategy_counts: list[dict] = []
+        method_counts: list[dict] = []
+        top_sources: list[dict] = []
+        top_dests: list[dict] = []
+        failed_logons: list[dict] = []
+        user_activities: list[dict] = []
+        if records:
+            df = pd.DataFrame(records)
+            # Priority breakdown
+            if "Priority" in df.columns:
+                prio = df["Priority"].value_counts().reset_index()
+                prio.columns = ["Priority", "Count"]
+                priority_counts = prio.to_dict(orient="records")
+            # Intent breakdown
+            if "Intent" in df.columns and not df["Intent"].empty:
+                ic = df["Intent"].value_counts().reset_index()
+                ic.columns = ["Intent", "Count"]
+                intent_counts = ic.to_dict(orient="records")
+            # Strategy breakdown
+            if "Strategy" in df.columns and not df["Strategy"].empty:
+                sc = df["Strategy"].value_counts().reset_index()
+                sc.columns = ["Strategy", "Count"]
+                strategy_counts = sc.to_dict(orient="records")
+            # Method breakdown (ALL methods, not capped)
+            if "Method" in df.columns and not df["Method"].empty:
+                mc = df["Method"].value_counts().reset_index()
+                mc.columns = ["Method", "Count"]
+                method_counts = mc.to_dict(orient="records")
+            # Top Sources (explode comma-separated)
+            if "Sources" in df.columns:
+                src_series = df["Sources"].replace("", pd.NA).dropna()
+                if not src_series.empty:
+                    exploded = src_series.astype(str).str.split(",").explode().str.strip()
+                    exploded = exploded[exploded != ""]
+                    if not exploded.empty:
+                        src_counts = exploded.value_counts().reset_index()
+                        src_counts.columns = ["Source", "Count"]
+                        top_sources = src_counts.to_dict(orient="records")
+            # Top Destinations (explode comma-separated)
+            if "Destinations" in df.columns:
+                dst_series = df["Destinations"].replace("", pd.NA).dropna()
+                if not dst_series.empty:
+                    exploded = dst_series.astype(str).str.split(",").explode().str.strip()
+                    exploded = exploded[exploded != ""]
+                    if not exploded.empty:
+                        dst_counts = exploded.value_counts().reset_index()
+                        dst_counts.columns = ["Destination", "Count"]
+                        top_dests = dst_counts.to_dict(orient="records")
+            # Failed Logons (Method contains 'Failed' or 'Logon')
+            if "Method" in df.columns:
+                df_failed = df[df["Method"].str.contains("Failed|Logon", case=False, na=False)].copy()
+                if not df_failed.empty:
+                    fl_counts = df_failed.groupby(["Method", "Destination Username"]).size().reset_index(name="Count")
+                    fl_counts = fl_counts.rename(columns={"Method": "Failed Logon Type"})
+                    fl_counts = fl_counts[["Failed Logon Type", "Count", "Destination Username"]]
+                    fl_counts = fl_counts.sort_values(by="Count", ascending=False)
+                    failed_logons = fl_counts.to_dict(orient="records")
+            # User Activities (Method contains 'User')
+            if "Method" in df.columns:
+                df_user = df[df["Method"].str.contains("User", case=False, na=False)].copy()
+                if not df_user.empty:
+                    ua_counts = df_user.groupby(["Method", "Destination Username"]).size().reset_index(name="Count")
+                    ua_counts = ua_counts.rename(columns={"Method": "User Activity Type"})
+                    ua_counts = ua_counts[["User Activity Type", "Count", "Destination Username"]]
+                    ua_counts = ua_counts.sort_values(by="Count", ascending=False)
+                    user_activities = ua_counts.to_dict(orient="records")
+            for dep_name in df["Deployment"].unique():
+                dep_df = df[df["Deployment"] == dep_name]
+                summary.append({
+                    "Client": dep_name,
+                    "Alarms": len(dep_df),
+                    "Top Strategy": dep_df["Strategy"].value_counts().idxmax() if not dep_df["Strategy"].empty else "N/A",
+                    "Top Intent": dep_df["Intent"].value_counts().idxmax() if not dep_df["Intent"].empty else "N/A",
+                    "Top Method": dep_df["Method"].value_counts().idxmax() if not dep_df["Method"].empty else "N/A",
+                })
+            summary.sort(key=lambda x: x["Alarms"], reverse=True)
+            # Cache destination usernames for autocomplete
+            if "Destination Username" in df.columns:
+                dest_users = df["Destination Username"].replace("", pd.NA).dropna().unique()
+                _cache["known_users"].update(str(u) for u in dest_users if u)
+        return {
+            "records": records, "summary": summary, "total": len(records),
+            "priority_counts": priority_counts,
+            "intent_counts": intent_counts,
+            "strategy_counts": strategy_counts,
+            "method_counts": method_counts,
+            "top_sources": top_sources,
+            "top_destinations": top_dests,
+            "failed_logons": failed_logons,
+            "user_activities": user_activities,
+        }
+@app.post("/api/events")
+async def get_events(req: EventRequest):
+    """Fetch ALL event pages in parallel, aggregate counts server-side."""
+    async with httpx.AsyncClient(verify=False, timeout=120) as client:
+        token, _ = await ensure_token(client)
+        deps = _cache.get("deployments", [])
+        if not deps:
+            raise HTTPException(400, "No deployments. Call /api/auth first.")
+        tz_offset_ms = 3600_000
+        adj_start = req.start_ms - tz_offset_ms
+        adj_end = req.end_ms - tz_offset_ms + 59_000
+        # Pick deployment
+        if req.deployment_index == -1:
+            dep = next((d for d in deps if d.get("_resolved_url")), None)
+        else:
+            dep = deps[req.deployment_index]
+        if not dep or not dep.get("_resolved_url"):
+            return {"records": [], "total": 0,
+                    "data_sources": [], "event_names": [], "source_users": [],
+                    "sensors": [], "dest_ports": [], "source_countries": [],
+                    "dest_countries": []}
+        dep_url = dep["_resolved_url"]
+        dep_name = dep.get("name", "Global")
+        dep_token = await _get_deployment_token(client, dep_url)
+        headers = {"Authorization": f"Bearer {dep_token or token}", "Content-Type": "application/json"}
+        url = urljoin(dep_url.rstrip("/") + "/", "/api/2.0/events")
+        base_params = {
+            f"{req.time_field}_gte": adj_start,
+            f"{req.time_field}_lte": adj_end,
+            "sort": f"{req.time_field},desc",
+            "size": 2500,
+        }
+        if req.suppressed == "Suppressed":
+            base_params["suppressed"] = "true"
+        elif req.suppressed == "Not Suppressed":
+            base_params["suppressed"] = "false"
+        def _parse_events(data):
+            """Extract event list from API response."""
+            events = []
+            if "_embedded" in data:
+                embedded = data["_embedded"]
+                for key in ("events", "eventResourceList", "eventResources"):
+                    if key in embedded and isinstance(embedded[key], list):
+                        events = embedded[key]
+                        break
+                if not events:
+                    for key, val in embedded.items():
+                        if isinstance(val, list) and len(val) > 0:
+                            events = val
+                            break
+            elif "events" in data:
+                events = data["events"]
+            elif isinstance(data, list):
+                events = data
+            return events
+        def _aggregate_events(events, counters):
+            """Aggregate category counts from a batch of events (memory-efficient)."""
+            for e in events:
+                ds = e.get("data_source_name") or e.get("plugin_name") or e.get("data_source") or ""
+                if ds:
+                    counters["data_source"][ds] = counters["data_source"].get(ds, 0) + 1
+                en = e.get("event_name") or e.get("name") or ""
+                if en:
+                    counters["event_name"][en] = counters["event_name"].get(en, 0) + 1
+                su = e.get("source_username") or e.get("source_user") or ""
+                if su:
+                    counters["source_user"][su] = counters["source_user"].get(su, 0) + 1
+                sn = e.get("sensor_name") or e.get("sensor_uuid") or ""
+                if sn:
+                    counters["sensor"][sn] = counters["sensor"].get(sn, 0) + 1
+                dp = str(e.get("destination_port") or "")
+                if dp:
+                    counters["dest_port"][dp] = counters["dest_port"].get(dp, 0) + 1
+                sc = _country_name(str(e.get("source_country") or ""))
+                if sc:
+                    counters["source_country"][sc] = counters["source_country"].get(sc, 0) + 1
+                dc = _country_name(str(e.get("destination_country") or ""))
+                if dc:
+                    counters["dest_country"][dc] = counters["dest_country"].get(dc, 0) + 1
+        try:
+            # ── Step 1: Fetch page 0 to get total pages + first batch ──
+            params_p0 = {**base_params, "page": 0}
+            r0 = await client.get(url, headers=headers, params=params_p0, timeout=30)
+            r0.raise_for_status()
+            data0 = r0.json()
+            page_meta = data0.get("page", {})
+            total_elements = page_meta.get("totalElements", 0)
+            total_pages = page_meta.get("totalPages", 0)
+            events_p0 = _parse_events(data0)
+            print(f"[EVENTS] Page 0: {len(events_p0)} events, total={total_elements}, pages={total_pages}")
+            # Initialize counters
+            counters = {
+                "data_source": {}, "event_name": {}, "source_user": {},
+                "sensor": {}, "dest_port": {}, "source_country": {}, "dest_country": {}
+            }
+            _aggregate_events(events_p0, counters)
+            # Keep page 0 events for the detail table
+            for e in events_p0:
+                e["_deployment_name"] = dep_name
+            sample_records = process_events(events_p0)
+            # Cache known users
+            for e in events_p0:
+                su = e.get("source_username") or e.get("source_user") or ""
+                if su:
+                    _cache["known_users"].add(str(su))
+            # ── Step 2: Fetch remaining pages in parallel ──
+            if total_pages > 1:
+                sem = asyncio.Semaphore(10)  # Max 10 concurrent requests
+                async def _fetch_page(pg):
+                    async with sem:
+                        try:
+                            params = {**base_params, "page": pg}
+                            r = await client.get(url, headers=headers, params=params, timeout=30)
+                            r.raise_for_status()
+                            return _parse_events(r.json())
+                        except Exception as ex:
+                            print(f"[EVENTS] Page {pg} failed: {ex}")
+                            return []
+                remaining_pages = list(range(1, total_pages))
+                print(f"[EVENTS] Fetching {len(remaining_pages)} remaining pages in parallel...")
+                results = await asyncio.gather(*[_fetch_page(p) for p in remaining_pages])
+                for page_events in results:
+                    _aggregate_events(page_events, counters)
+                    # Also cache users from all pages
+                    for e in page_events:
+                        su = e.get("source_username") or e.get("source_user") or ""
+                        if su:
+                            _cache["known_users"].add(str(su))
+                print(f"[EVENTS] All pages aggregated. Counters: "
+                      f"ds={len(counters['data_source'])}, en={len(counters['event_name'])}, "
+                      f"su={len(counters['source_user'])}")
+            # ── Step 3: Build sorted category tables ──
+            def _sorted_counts(counter, label, n=10):
+                items = sorted(counter.items(), key=lambda x: x[1], reverse=True)[:n]
+                return [{label: k, "Count": v} for k, v in items]
+            # Also update per-deployment user cache
+            dep_key = f"known_users_{req.deployment_index}"
+            if dep_key not in _cache:
+                _cache[dep_key] = set()
+            _cache[dep_key].update(_cache["known_users"])
+            return {
+                "records": sample_records,
+                "total": total_elements,
+                "data_sources": _sorted_counts(counters["data_source"], "Data Source", 10),
+                "event_names": _sorted_counts(counters["event_name"], "Event Name", 10),
+                "source_users": _sorted_counts(counters["source_user"], "Source User", 10),
+                "sensors": _sorted_counts(counters["sensor"], "Sensor", 10),
+                "dest_ports": _sorted_counts(counters["dest_port"], "Destination Port", 10),
+                "source_countries": _sorted_counts(counters["source_country"], "Source Country", 10),
+                "dest_countries": _sorted_counts(counters["dest_country"], "Destination Country", 10),
+            }
+        except Exception as e:
+            raise HTTPException(500, f"Event fetch failed: {e}")
+@app.post("/api/export-excel")
+async def export_excel(req: AlarmRequest):
+    """Re-fetch alarms and return as Excel."""
+    # Re-use the alarms endpoint logic
+    result = await get_alarms(req)
+    records = result["records"]
+    summary = result["summary"]
+    if not records:
+        raise HTTPException(404, "No alarms to export.")
+    df_raw = pd.DataFrame(records)
+    df_summary = pd.DataFrame(summary) if summary else pd.DataFrame()
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+        if not df_summary.empty:
+            df_summary.to_excel(writer, sheet_name="Summary", index=False)
+        df_raw.to_excel(writer, sheet_name="Raw Alarms", index=False)
+        workbook = writer.book
+        h_fmt = workbook.add_format({"bold": True, "bg_color": "#1E3A8A", "font_color": "white", "border": 1})
+        for sheet_name in writer.sheets:
+            ws = writer.sheets[sheet_name]
+            df_ref = df_summary if sheet_name == "Summary" else df_raw
+            for col_num, value in enumerate(df_ref.columns.values):
+                ws.write(0, col_num, value, h_fmt)
+                ws.set_column(col_num, col_num, 25 if sheet_name == "Raw Alarms" else 20)
+    output.seek(0)
+    filename = f"AlienVault_Alarms_{datetime.date.today().isoformat()}.xlsx"
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+# ══════════════════════════════════════════════════════════════════════════
+# KNOWN USERS — Autocomplete Cache (per deployment)
+# ══════════════════════════════════════════════════════════════════════════
+@app.get("/api/known-users")
+async def get_known_users(q: str = "", deployment_index: int = -1):
+    """Return cached usernames for autocomplete, optionally scoped to a deployment."""
+    # Collect users from the right scope
+    if deployment_index >= 0:
+        dep_key = f"known_users_{deployment_index}"
+        users = sorted(_cache.get(dep_key, set()))
+    else:
+        # Merge all per-deployment caches + global
+        all_users = set(_cache.get("known_users", set()))
+        for k, v in _cache.items():
+            if k.startswith("known_users_") and isinstance(v, set):
+                all_users.update(v)
+        users = sorted(all_users)
+    if q:
+        q_lower = q.lower()
+        users = [u for u in users if q_lower in u.lower()]
+    return {"users": users[:50]}
+# ══════════════════════════════════════════════════════════════════════════
+# USER ACTIVITY LOG — Cross-Client Search
+# ══════════════════════════════════════════════════════════════════════════
+async def _search_user_events(client: httpx.AsyncClient, dep: dict, username: str,
+                               adj_start: int, adj_end: int, central_token: str) -> list[dict]:
+    """Fetch events for a specific user from a single deployment."""
+    dep_url = dep.get("_resolved_url")
+    if not dep_url:
+        return []
+    dep_name = dep.get("name", "Unknown")
+    dep_token = await _get_deployment_token(client, dep_url)
+    headers = {"Authorization": f"Bearer {dep_token or central_token}", "Content-Type": "application/json"}
+    params = {
+        "timestamp_occured_gte": adj_start,
+        "timestamp_occured_lte": adj_end,
+        "sort": "timestamp_occured,desc",
+        "size": 2500,
+        "source_username": username,
+    }
+    url = urljoin(dep_url.rstrip("/") + "/", "/api/2.0/events")
+    try:
+        r = await client.get(url, headers=headers, params=params, timeout=30)
+        if r.status_code != 200:
+            print(f"[USER-ACT] {dep_name}: HTTP {r.status_code}")
+            return []
+        data = r.json()
+        events = []
+        if "_embedded" in data:
+            embedded = data["_embedded"]
+            for key in ("events", "eventResourceList", "eventResources"):
+                if key in embedded and isinstance(embedded[key], list):
+                    events = embedded[key]
+                    break
+            if not events:
+                for key, val in embedded.items():
+                    if isinstance(val, list) and len(val) > 0:
+                        events = val
+                        break
+        elif "events" in data:
+            events = data["events"]
+        for e in events:
+            e["_deployment_name"] = dep_name
+        print(f"[USER-ACT] {dep_name}: found {len(events)} events for '{username}'")
+        return events
+    except Exception as e:
+        print(f"[USER-ACT] {dep_name}: error - {e}")
+        return []
+def _group_timeline(records: list[dict], granularity: str) -> list[dict]:
+    """Group event records into timeline buckets by granularity."""
+    if not records:
+        return []
+    df = pd.DataFrame(records)
+    if "Time Created" not in df.columns:
+        return []
+    df["_ts"] = pd.to_datetime(df["Time Created"], format="%b %d, %Y %I:%M %p", errors="coerce")
+    df = df.dropna(subset=["_ts"])
+    if df.empty:
+        return []
+    fmt_map = {
+        "minutes": "%Y-%m-%d %H:%M",
+        "hourly": "%Y-%m-%d %H:00",
+        "daily": "%Y-%m-%d",
+        "monthly": "%Y-%m",
+        "quarterly": None,  # handled separately
+    }
+    if granularity == "quarterly":
+        df["_bucket"] = df["_ts"].dt.to_period("Q").astype(str)
+    else:
+        fmt = fmt_map.get(granularity, "%Y-%m-%d")
+        df["_bucket"] = df["_ts"].dt.strftime(fmt)
+    counts = df.groupby("_bucket").size().reset_index(name="Count")
+    counts.columns = ["Period", "Count"]
+    counts = counts.sort_values("Period")
+    return counts.to_dict(orient="records")
+@app.post("/api/user-activity")
+async def get_user_activity(req: UserActivityRequest):
+    """Search for a user's activity log on the selected deployment."""
+    async with httpx.AsyncClient(verify=False, timeout=90) as client:
+        token, _ = await ensure_token(client)
+        deps = _cache.get("deployments", [])
+        if not deps:
+            raise HTTPException(400, "No deployments. Call /api/auth first.")
+        tz_offset_ms = 3600_000
+        adj_start = req.start_ms - tz_offset_ms
+        adj_end = req.end_ms - tz_offset_ms + 59_000
+        username = req.username.strip()
+        if not username:
+            raise HTTPException(400, "Username is required.")
+        # Scope to selected deployment or search all
+        if req.deployment_index >= 0 and req.deployment_index < len(deps):
+            target_deps = [deps[req.deployment_index]]
+            print(f"[USER-ACT] Searching '{username}' on client: {target_deps[0].get('name', 'Unknown')}")
+        else:
+            target_deps = [d for d in deps if d.get("_resolved_url")]
+            print(f"[USER-ACT] Searching '{username}' across ALL {len(target_deps)} deployments...")
+        # Search target deployment(s) in parallel
+        tasks = [
+            _search_user_events(client, dep, username, adj_start, adj_end, token)
+            for dep in target_deps if dep.get("_resolved_url")
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # Merge all events
+        all_events = []
+        for r in results:
+            if isinstance(r, list):
+                all_events.extend(r)
+        records = process_events(all_events)
+        print(f"[USER-ACT] Total: {len(records)} events found for '{username}'")
+        # Timeline grouping
+        timeline = _group_timeline(records, req.granularity)
+        # Breakdowns
+        activity_by_client = []
+        event_types = []
+        data_sources = []
+        source_countries = []
+        if records:
+            df = pd.DataFrame(records)
+            def _top(col, label, n=15):
+                if col not in df.columns:
+                    return []
+                s = df[col].replace("", pd.NA).dropna()
+                if s.empty:
+                    return []
+                c = s.value_counts().head(n).reset_index()
+                c.columns = [label, "Count"]
+                return c.to_dict(orient="records")
+            activity_by_client = _top("Deployment", "Client", 20)
+            event_types = _top("Event Name", "Event Name", 15)
+            data_sources = _top("Data Source", "Data Source", 10)
+            source_countries = _top("Source Country", "Source Country", 10)
+        return {
+            "username": username,
+            "total": len(records),
+            "clients_active": len(set(r.get("Deployment", "") for r in records)),
+            "records": records,
+            "timeline": timeline,
+            "activity_by_client": activity_by_client,
+            "event_types": event_types,
+            "data_sources": data_sources,
+            "source_countries": source_countries,
+        }
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
